@@ -1,5 +1,8 @@
 <template>
-  <div id="manageQuestionView">
+  <div id="manageQuestionView" class="page-shell">
+    <h2 class="page-title">管理题目</h2>
+    <p class="page-subtitle">修改会跳转到编辑页，删除需谨慎操作</p>
+    <div class="page-card">
     <a-table
       ref="tableRef"
       :columns="columns"
@@ -13,12 +16,15 @@
       @page-change="onPageChange"
     >
       <template #optional="{ record }">
-        <a-space>
-          <a-button type="primary" @click="doUpdate(record)"> 修改</a-button>
-          <a-button status="danger" @click="doDelete(record)">删除</a-button>
+        <a-space size="mini">
+          <a-button size="small" @click="doUpdate(record)">修改</a-button>
+          <a-popconfirm content="确定删除这道题？删除后不可恢复" @ok="doDelete(record)">
+            <a-button size="small" status="danger">删除</a-button>
+          </a-popconfirm>
         </a-space>
       </template>
     </a-table>
+    </div>
   </div>
 </template>
 

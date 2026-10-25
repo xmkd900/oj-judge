@@ -1,6 +1,8 @@
 <template>
-  <div id="userProfileView">
-    <a-card title="个人中心" style="max-width: 640px; margin: 0 auto">
+  <div id="userProfileView" class="page-shell">
+    <h2 class="page-title">个人中心</h2>
+    <p class="page-subtitle">维护你的昵称、头像与简介</p>
+    <a-card style="max-width: 640px; margin: 0 auto">
       <a-descriptions :column="1" bordered style="margin-bottom: 24px">
         <a-descriptions-item label="用户 ID">
           {{ loginUser.id ?? "-" }}

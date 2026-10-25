@@ -1,10 +1,16 @@
 <template>
-  <div id="questionsView">
-    <a-form :model="searchParams" layout="inline">
-      <a-form-item field="title" label="名称" style="min-width: 240px">
-        <a-input v-model="searchParams.title" placeholder="请输入名称" />
-      </a-form-item>
-      <a-form-item field="tags" label="标签" style="min-width: 240px">
+  <div id="questionsView" class="page-shell">
+    <h2 class="page-title">题目</h2>
+    <p class="page-subtitle">共 {{ total }} 道题，按标签筛选或直接搜索题目名称</p>
+    <div class="page-card">
+      <div class="filter-bar">
+        <a-input
+          v-model="searchParams.title"
+          placeholder="搜索题目名称"
+          allow-clear
+          :style="{ width: '240px' }"
+          @press-enter="doSubmit"
+        />
         <a-select
           v-model="searchParams.tags"
           :options="tagOptions"
@@ -13,48 +19,41 @@
           allow-clear
           :style="{ width: '320px' }"
         />
-      </a-form-item>
-      <a-form-item>
-        <a-button type="primary" @click="doSubmit">提交</a-button>
-      </a-form-item>
-    </a-form>
-    <a-divider size="0" />
-    <a-table
-      ref="tableRef"
-      :columns="columns"
-      :data="dataList"
-      :pagination="{
-        showTotal: true,
-        pageSize: searchParams.pageSize,
-        current: searchParams.current,
-        total,
-      }"
-      @page-change="onPageChange"
-      @sorter-change="onSorterChange"
-    >
-      <template #tags="{ record }">
-        <a-space wrap>
-          <a-tag v-for="(tag, index) of record.tags" :key="index" color="green"
-            >{{ tag }}
-          </a-tag>
-        </a-space>
-      </template>
-      <template #acceptedRate="{ record }">
-        {{
-          acceptedRate(record)
-        }}
-      </template>
-      <template #createTime="{ record }">
-        {{ formatDate(record.createTime) }}
-      </template>
-      <template #optional="{ record }">
-        <a-space>
-          <a-button type="primary" @click="toQuestionPage(record)">
-            做题
-          </a-button>
-        </a-space>
-      </template>
-    </a-table>
+        <a-button type="primary" @click="doSubmit">查询</a-button>
+      </div>
+      <a-table
+        ref="tableRef"
+        :columns="columns"
+        :data="dataList"
+        :pagination="{
+          showTotal: true,
+          pageSize: searchParams.pageSize,
+          current: searchParams.current,
+          total,
+        }"
+        @page-change="onPageChange"
+        @sorter-change="onSorterChange"
+      >
+        <template #tags="{ record }">
+          <a-space wrap size="4">
+            <a-tag v-for="(tag, index) of record.tags" :key="index" size="small"
+              >{{ tag }}
+            </a-tag>
+          </a-space>
+        </template>
+        <template #acceptedRate="{ record }">
+          {{
+            acceptedRate(record)
+          }}
+        </template>
+        <template #createTime="{ record }">
+          {{ formatDate(record.createTime) }}
+        </template>
+        <template #optional="{ record }">
+          <a-link @click="toQuestionPage(record)">做题 →</a-link>
+        </template>
+      </a-table>
+    </div>
   </div>
 </template>
 
@@ -93,7 +92,7 @@ const total = ref(0);
 const searchParams = ref<QuestionQueryRequest>({
   title: "",
   tags: [],
-  pageSize: 8,
+  pageSize: 15,
   current: 1,
   // 显式声明排序：最新创建的排最前面。
   // 后端默认也是这个，但写在这里能让排序意图在代码和网络面板里都看得见。

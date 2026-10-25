@@ -1,42 +1,41 @@
 <template>
-  <div id="questionSubmitView">
-    <a-form :model="searchParams" layout="inline">
-      <a-form-item field="questionId" label="题号" style="min-width: 240px">
-        <a-input v-model="searchParams.questionId" placeholder="请输入" />
-      </a-form-item>
-      <a-form-item field="language" label="编程语言" style="min-width: 240px">
+  <div id="questionSubmitView" class="page-shell">
+    <h2 class="page-title">提交记录</h2>
+    <p class="page-subtitle">判题结果实时刷新，等待中的记录每 2 秒自动查询一次</p>
+    <div class="page-card">
+      <div class="filter-bar">
+        <a-input-number
+          v-model="searchParams.questionId"
+          placeholder="题号"
+          hide-button
+          allow-clear
+          :style="{ width: '140px' }"
+        />
         <a-select
           v-model="searchParams.language"
-          :style="{ width: '320px' }"
-          placeholder="选择编程语言"
-        >
-          <a-option>java</a-option>
-          <a-option>cpp</a-option>
-          <a-option>go</a-option>
-          <a-option>python</a-option>
-        </a-select>
-      </a-form-item>
-      <a-form-item>
+          :options="['java', 'cpp', 'go', 'python']"
+          placeholder="编程语言"
+          allow-clear
+          :style="{ width: '160px' }"
+        />
         <a-button type="primary" @click="doSubmit">搜索</a-button>
-      </a-form-item>
-    </a-form>
-    <!-- 后端对普通用户强制只返回自己的提交，这里如实告知，避免用户以为"别人的记录去哪了" -->
-    <a-alert v-if="!isAdmin" type="normal" style="margin-bottom: 12px">
-      这里只显示你自己的提交记录
-    </a-alert>
-    <a-divider size="0" />
-    <a-table
-      ref="tableRef"
-      :columns="columns"
-      :data="dataList"
-      :pagination="{
-        showTotal: true,
-        pageSize: searchParams.pageSize,
-        current: searchParams.current,
-        total,
-      }"
-      @page-change="onPageChange"
-    >
+      </div>
+      <!-- 后端对普通用户强制只返回自己的提交，这里如实告知，避免用户以为"别人的记录去哪了" -->
+      <a-alert v-if="!isAdmin" type="normal" style="margin-bottom: 12px">
+        这里只显示你自己的提交记录
+      </a-alert>
+      <a-table
+        ref="tableRef"
+        :columns="columns"
+        :data="dataList"
+        :pagination="{
+          showTotal: true,
+          pageSize: searchParams.pageSize,
+          current: searchParams.current,
+          total,
+        }"
+        @page-change="onPageChange"
+      >
       <!-- 结论列：判完了就是 Accepted / 编译错误 / 超时……，没判完就显示"等待中/判题中" -->
       <template #status="{ record }">
         <a-space direction="vertical" size="mini">
@@ -81,6 +80,7 @@
         {{ formatDate(record.createTime) }}
       </template>
     </a-table>
+    </div>
   </div>
 </template>
 

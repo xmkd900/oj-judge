@@ -1,10 +1,9 @@
 <template>
   <div id="userLoginView">
-    <h2 style="margin-bottom: 16px">用户登录</h2>
+    <h2 class="auth-title">欢迎回来</h2>
+    <p class="auth-subtitle">登录后继续做题、发帖和查看提交记录</p>
     <a-form
-      style="max-width: 480px; margin: 0 auto"
-      label-align="left"
-      auto-label-width
+      layout="vertical"
       :model="form"
       @submit-success="handleSubmit"
     >
@@ -27,14 +26,19 @@
           @press-enter="handleSubmit"
         />
       </a-form-item>
-      <a-form-item>
-        <a-space>
-          <a-button type="primary" html-type="submit" :loading="submitting">
-            登录
-          </a-button>
-          <a-button type="text" @click="toRegister">还没有账号？去注册</a-button>
-        </a-space>
-      </a-form-item>
+      <a-button
+        type="primary"
+        long
+        html-type="submit"
+        :loading="submitting"
+        class="auth-submit"
+      >
+        登 录
+      </a-button>
+      <div class="auth-switch">
+        还没有账号？
+        <a-link @click="toRegister">去注册</a-link>
+      </div>
     </a-form>
   </div>
 </template>
@@ -92,3 +96,31 @@ const toRegister = () => {
   });
 };
 </script>
+
+<style scoped>
+.auth-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 650;
+  text-align: center;
+}
+
+.auth-subtitle {
+  margin: 0 0 20px;
+  font-size: 13px;
+  color: var(--color-text-3, #86909c);
+  text-align: center;
+}
+
+.auth-submit {
+  margin-top: 8px;
+  letter-spacing: 4px;
+}
+
+.auth-switch {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--color-text-3, #86909c);
+}
+</style>

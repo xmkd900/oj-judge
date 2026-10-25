@@ -1,57 +1,50 @@
 <template>
-  <a-row id="globalHeader" align="center" :wrap="false">
-    <a-col flex="auto">
-      <a-menu
-        mode="horizontal"
-        :selected-keys="selectedKeys"
-        @menu-item-click="doMenuClick"
-      >
-        <a-menu-item
-          key="0"
-          :style="{ padding: 0, marginRight: '38px' }"
-          disabled
-        >
-          <div class="title-bar">
-            <img class="logo" src="../assets/oj-logo.png" />
-            <div class="title">OJ</div>
-          </div>
-        </a-menu-item>
-        <a-menu-item v-for="item in visibleRoutes" :key="item.path">
-          {{ item.name }}
-        </a-menu-item>
-      </a-menu>
-    </a-col>
-    <a-col flex="160px">
-      <div class="user-area">
-        <!-- 已登录：头像 + 下拉菜单（个人中心 / 退出登录） -->
-        <a-dropdown v-if="isLogin" @select="onUserMenuSelect">
-          <a-button type="text" class="user-trigger">
-            <a-space :size="6">
-              <a-avatar
-                :size="24"
-                :image-url="loginUser.userAvatar || undefined"
-              >
-                {{ (loginUser.userName || "?").slice(0, 1) }}
-              </a-avatar>
-              <span class="user-name">{{ loginUser.userName || "未命名" }}</span>
-            </a-space>
-          </a-button>
-          <template #content>
-            <a-doption value="profile">个人中心</a-doption>
-            <a-doption value="logout">退出登录</a-doption>
-          </template>
-        </a-dropdown>
+  <div id="globalHeader" class="header-inner">
+    <div class="brand" @click="go('/')">
+      <span class="brand-mark">OJ</span>
+      <span class="brand-text">
+        <div class="brand-name">OJ 在线判题</div>
+        <div class="brand-desc">Online Judge</div>
+      </span>
+    </div>
 
-        <!-- 未登录：登录 / 注册 -->
-        <a-space v-else :size="4">
-          <a-button type="text" @click="go('/user/login')">登录</a-button>
-          <a-button type="primary" size="small" @click="go('/user/register')">
-            注册
-          </a-button>
-        </a-space>
-      </div>
-    </a-col>
-  </a-row>
+    <a-menu
+      mode="horizontal"
+      class="nav-menu"
+      :selected-keys="selectedKeys"
+      @menu-item-click="doMenuClick"
+    >
+      <a-menu-item v-for="item in visibleRoutes" :key="item.path">
+        {{ item.name }}
+      </a-menu-item>
+    </a-menu>
+
+    <div class="user-area">
+      <!-- 已登录：头像 + 下拉菜单（个人中心 / 退出登录） -->
+      <a-dropdown v-if="isLogin" @select="onUserMenuSelect">
+        <a-button type="text" class="user-trigger">
+          <a-space :size="8">
+            <a-avatar :size="26" :image-url="loginUser.userAvatar || undefined">
+              {{ (loginUser.userName || "?").slice(0, 1) }}
+            </a-avatar>
+            <span class="user-name">{{ loginUser.userName || "未命名" }}</span>
+          </a-space>
+        </a-button>
+        <template #content>
+          <a-doption value="profile">个人中心</a-doption>
+          <a-doption value="logout">退出登录</a-doption>
+        </template>
+      </a-dropdown>
+
+      <!-- 未登录：登录 / 注册 -->
+      <a-space v-else :size="8">
+        <a-button type="text" @click="go('/user/login')">登录</a-button>
+        <a-button type="primary" size="small" @click="go('/user/register')">
+          注册
+        </a-button>
+      </a-space>
+    </div>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -118,30 +111,45 @@ const onUserMenuSelect = async (value: string) => {
 </script>
 
 <style scoped>
-.title-bar {
+.header-inner {
   display: flex;
   align-items: center;
+  max-width: 1280px;
+  margin: 0 auto;
 }
 
-.title {
-  color: #444;
-  margin-left: 16px;
+.brand {
+  display: flex;
+  align-items: center;
+  flex: none;
+  cursor: pointer;
+  padding: 0 20px 0 4px;
 }
 
-.logo {
-  height: 48px;
+.nav-menu {
+  flex: 1;
+  min-width: 0;
 }
 
 .user-area {
+  flex: none;
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  padding-left: 12px;
+}
+
+.user-trigger {
+  height: 40px;
+  padding: 0 10px;
 }
 
 .user-name {
-  max-width: 90px;
+  max-width: 96px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--color-text-1);
+  font-size: 13px;
 }
 </style>

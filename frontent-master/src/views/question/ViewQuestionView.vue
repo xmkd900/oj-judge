@@ -2,9 +2,18 @@
   <div id="viewQuestionView">
     <a-row :gutter="[24, 24]">
       <a-col :md="12" :xs="24">
-        <a-tabs default-active-key="question" @change="onTabChange">
+        <div class="page-card">
+          <a-tabs default-active-key="question" @change="onTabChange">
           <a-tab-pane key="question" title="题目">
             <a-card v-if="question" :title="question.title">
+              <a-space wrap size="4" style="margin-bottom: 4px">
+                <a-tag
+                  v-for="(tag, index) of question.tags"
+                  :key="index"
+                  size="small"
+                  >{{ tag }}
+                </a-tag>
+              </a-space>
               <a-descriptions
                 title="判题条件"
                 :column="{ xs: 1, md: 2, lg: 3 }"
@@ -49,16 +58,6 @@
                 </div>
               </div>
 
-              <template #extra>
-                <a-space wrap>
-                  <a-tag
-                    v-for="(tag, index) of question.tags"
-                    :key="index"
-                    color="green"
-                    >{{ tag }}
-                  </a-tag>
-                </a-space>
-              </template>
             </a-card>
           </a-tab-pane>
           <a-tab-pane key="comment" title="评论">
@@ -80,17 +79,16 @@
             <a-empty v-else :description="answerError || '暂无题解'" />
           </a-tab-pane>
         </a-tabs>
+        </div>
       </a-col>
       <a-col :md="12" :xs="24">
-        <a-form :model="form" layout="inline">
-          <a-form-item
-            field="language"
-            label="编程语言"
-            style="min-width: 240px"
-          >
+        <div class="page-card editor-card">
+          <div class="editor-head">
+            <span class="editor-label">代码</span>
             <a-select
               v-model="form.language"
-              :style="{ width: '320px' }"
+              :style="{ width: '160px' }"
+              size="small"
               placeholder="选择编程语言"
               @change="onLanguageChange"
             >
@@ -99,8 +97,7 @@
               <a-option>go</a-option>
               <a-option>python</a-option>
             </a-select>
-          </a-form-item>
-        </a-form>
+          </div>
         <!-- 语言约定提示：最常见的编译错误就是入口类名不对 -->
         <a-alert v-if="languageTip" type="normal" style="margin-bottom: 8px">
           {{ languageTip }}
@@ -110,8 +107,12 @@
           :language="form.language"
           :handle-change="changeCode"
         />
-        <a-divider size="0" />
-        <a-button type="primary" style="min-width: 200px" @click="doSubmit">
+        <a-button
+          type="primary"
+          long
+          style="margin-top: 12px"
+          @click="doSubmit"
+        >
           提交代码
         </a-button>
         <!-- 提交后直接把结论显示在这里，不用来回切页面 -->
@@ -130,6 +131,7 @@
               <pre class="error-detail">{{ lastResult.errorMessage }}</pre>
             </a-collapse-item>
           </a-collapse>
+        </div>
         </div>
       </a-col>
     </a-row>
@@ -328,6 +330,19 @@ const changeCode = (value: string) => {
 
 #viewQuestionView .arco-space-horizontal .arco-space-item {
   margin-bottom: 0 !important;
+}
+
+/* 右侧编辑器卡片：头部一行放标题和语言选择 */
+.editor-card .editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.editor-card .editor-label {
+  font-size: 14px;
+  font-weight: 600;
 }
 
 /* 示例（样例）区块 */

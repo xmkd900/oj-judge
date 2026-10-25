@@ -1,6 +1,8 @@
 <template>
-  <div id="addQuestionView">
-    <h2>创建题目</h2>
+  <div id="addQuestionView" class="page-shell">
+    <h2 class="page-title">创建题目</h2>
+    <p class="page-subtitle">题面用 Markdown 编写，测试用例仅用于判题、不对做题者展示</p>
+    <div class="page-card">
     <a-form :model="form" label-align="left">
       <a-form-item field="title" label="标题">
         <a-input v-model="form.title" placeholder="请输入标题" />
@@ -187,6 +189,7 @@
         </a-button>
       </a-form-item>
     </a-form>
+    </div>
   </div>
 </template>
 

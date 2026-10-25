@@ -1,6 +1,9 @@
 <template>
-  <div id="userManageView">
-    <a-form :model="searchParams" layout="inline" style="margin-bottom: 16px">
+  <div id="userManageView" class="page-shell">
+    <h2 class="page-title">用户管理</h2>
+    <p class="page-subtitle">支持昵称模糊搜索，封禁后用户将无法登录</p>
+    <div class="page-card">
+    <a-form :model="searchParams" layout="inline" class="filter-bar">
       <a-form-item field="userName" label="昵称">
         <a-input
           v-model="searchParams.userName"
@@ -62,6 +65,7 @@
         </a-space>
       </template>
     </a-table>
+    </div>
 
     <!-- 编辑弹窗 -->
     <a-modal
