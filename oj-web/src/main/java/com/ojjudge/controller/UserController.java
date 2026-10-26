@@ -12,6 +12,7 @@ import com.ojjudge.dto.UserUpdateMyDTO;
 import com.ojjudge.security.LoginResult;
 import com.ojjudge.security.RefreshTokenCookieHelper;
 import com.ojjudge.security.TokenPair;
+import com.ojjudge.service.FileService;
 import com.ojjudge.service.UserService;
 import com.ojjudge.vo.LoginResponseVO;
 import com.ojjudge.vo.TokenResponseVO;
@@ -28,6 +29,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 /**
  * 用户接口。
@@ -47,6 +49,8 @@ public class UserController {
     private final UserService userService;
 
     private final RefreshTokenCookieHelper refreshTokenCookieHelper;
+
+    private final FileService fileService;
 
     /**
      * 用户注册
@@ -99,6 +103,19 @@ public class UserController {
     @PostMapping("/update/my")
     public BaseResponse<Boolean> updateMy(@RequestBody @Valid UserUpdateMyDTO userUpdateMyDTO) {
         return BaseResponse.success(userService.updateMy(userUpdateMyDTO));
+    }
+
+    /**
+     * 上传头像（第一阶段，临时预览）。
+     *
+     * <p>文件存为<b>临时</b>对象并返回预览 URL，此时头像<b>还没有生效</b>：
+     * 用户点「保存」时前端把临时 URL 放进 {@code /update/my} 的 userAvatar 字段，
+     * 后端才把临时对象转正并写库。一直没保存的临时对象由定时任务按 TTL 清理，
+     * 所以"传了图但没保存"不会留下垃圾。
+     */
+    @PostMapping("/avatar")
+    public BaseResponse<String> uploadAvatar(@RequestParam("file") MultipartFile file) {
+        return BaseResponse.success(fileService.storeTempAvatar(file));
     }
 
     /**

@@ -121,6 +121,13 @@
             <artifactId>spring-cloud-starter-alibaba-nacos-config</artifactId>
         </dependency>
         -->
+
+        <!-- MinIO 客户端：头像对象存储。换了存储后端时只动 FileServiceImpl，业务代码不感知 -->
+        <dependency>
+            <groupId>io.minio</groupId>
+            <artifactId>minio</artifactId>
+            <version>8.5.17</version>
+        </dependency>
     </dependencies>
 
     <build>

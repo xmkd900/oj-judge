@@ -106,6 +106,15 @@ public class CacheConfig implements CachingConfigurer {
     private long questionIdsTtlMinutes;
 
     /**
+     * "确认不存在"题目 id 标记的存活时间（秒）。
+     *
+     * <p>必须短：它存在的意义是挡住对不存在 id 的反复探测，
+     * 而不是当真——万一标记期间题目真的建出来了，最多误拒这么久。
+     */
+    @Value("${cache.ttl.question-missing-seconds:60}")
+    private long questionMissingTtlSeconds;
+
+    /**
      * key 前缀。带版本号：将来类结构不兼容旧缓存时，把 v1 改成 v2 就整体切走。
      */
     private static final String KEY_PREFIX = "oj:v1:";
@@ -136,6 +145,10 @@ public class CacheConfig implements CachingConfigurer {
         perCache.put(CacheNames.QUESTION_IDS, cacheConfig(
                 Duration.ofMinutes(questionIdsTtlMinutes),
                 jsonSerializer(objectMapper, types.constructType(QuestionIdPage.class))));
+        // "确认不存在"的题目 id 标记：值就是 id 字符串，用 String 序列化就够了。
+        // key 也得是字符串 —— 这里不走注解，调用方传 String.valueOf(id) 进来
+        perCache.put(CacheNames.QUESTION_MISSING, cacheConfig(
+                Duration.ofSeconds(questionMissingTtlSeconds), stringSerializer()));
 
         return RedisCacheManager.builder(connectionFactory)
                 // 没在上面登记的缓存名会用这份默认配置（同样带 TTL，不会永生）。
@@ -170,6 +183,15 @@ public class CacheConfig implements CachingConfigurer {
     private static RedisSerializer<Object> jsonSerializer(ObjectMapper mapper, JavaType type) {
         return (RedisSerializer<Object>) (RedisSerializer<?>)
                 new JacksonJsonRedisSerializer<>(mapper, type);
+    }
+
+    /**
+     * String 值的序列化器（给"缺失标记"这类纯字符串缓存用）。
+     * 强转原因同 {@link #jsonSerializer}。
+     */
+    @SuppressWarnings("unchecked")
+    private static RedisSerializer<Object> stringSerializer() {
+        return (RedisSerializer<Object>) (RedisSerializer<?>) RedisSerializer.string();
     }
 
     /**

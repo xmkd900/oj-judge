@@ -40,9 +40,24 @@ spring:
   servlet:
     multipart:
       max-file-size: 10MB
+      # 一次请求的整体上限：头像上传只有一个文件，比单文件略大一点留余量
+      max-request-size: 12MB
 
   jackson:
     default-property-inclusion: non_null
+
+# ===== 头像存储（MinIO 对象存储） =====
+# 数据库里只存完整访问 URL（http://<endpoint>/<bucket>/<object>），
+# 桶设置为匿名可读，浏览器直接从 MinIO 取图，不经过后端。
+# 换 Endpoint（比如换机器、上 HTTPS）时旧 URL 会失效 —— 数据库存的是完整 URL，
+# 这是有意的取舍：省一次后端拼装，代价是迁移时要批量替换 URL（头像不是强一致数据，可接受）。
+minio:
+  endpoint: ${MINIO_ENDPOINT:http://localhost:9000}
+  access-key: ${MINIO_ACCESS_KEY:minioadmin}
+  secret-key: ${MINIO_SECRET_KEY:minioadmin}
+  bucket: ${MINIO_BUCKET:oj-avatar}
+  # 单个头像的大小上限（字节），默认 2MB = 2 * 1024 * 1024
+  avatar-max-bytes: 3145728
 
 mybatis-plus:
   configuration:

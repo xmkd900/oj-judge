@@ -22,6 +22,7 @@ import com.ojjudge.security.LoginUserDetails;
 import com.ojjudge.security.RefreshTokenService;
 import com.ojjudge.security.SecurityUtils;
 import com.ojjudge.security.TokenPair;
+import com.ojjudge.service.FileService;
 import com.ojjudge.service.UserService;
 import com.ojjudge.vo.UserLoginVO;
 import com.ojjudge.vo.UserVO;
@@ -64,6 +65,7 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
     private final AuthenticationManager authenticationManager;
     private final JwtTokenProvider jwtTokenProvider;
     private final RefreshTokenService refreshTokenService;
+    private final FileService fileService;
 
     // ------------------------------------------------------------------ 注册
 
@@ -200,8 +202,14 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             update.setUserName(dto.getUserName());
             dirty = true;
         }
+        // 头像是两阶段生命周期：前端传来的可能是刚上传的"临时"URL（tmp/ 前缀）。
+        // 用户点了保存，现在才转正（tmp/ -> avatar/），数据库里始终只写正式 URL。
+        // 转正失败直接中止本次保存 —— 反正旧头像没动，用户重试即可，无半成品。
+        String finalAvatar = null;
         if (dto.getUserAvatar() != null) {
-            update.setUserAvatar(dto.getUserAvatar());
+            String newAvatar = dto.getUserAvatar();
+            finalAvatar = newAvatar.isEmpty() ? "" : fileService.bindAvatar(newAvatar);
+            update.setUserAvatar(finalAvatar);
             dirty = true;
         }
         if (dto.getUserProfile() != null) {
@@ -212,8 +220,22 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "没有需要更新的字段");
         }
         update.setUpdateTime(LocalDateTime.now());
-        return this.updateById(update);
+        boolean ok;
+        try {
+            ok = this.updateById(update);
+        } catch (Exception e) {
+            // 补偿：库没写进去，刚转正的对象删掉，不留无主文件
+            fileService.deleteAvatarByUrl(finalAvatar);
+            throw e;
+        }
+        if (ok && finalAvatar != null) {
+            // 头像被替换（或清空）了：把旧的"正式"头像从存储里删掉，别留垃圾。
+            // 外链、旧后端地址会在这里被自然跳过
+            fileService.deleteAvatarByUrl(user.getUserAvatar());
+        }
+        return ok;
     }
+
 
     // ------------------------------------------------------- 获取当前登录用户
 

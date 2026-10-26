@@ -113,11 +113,19 @@ public class QuestionCacheService {
      *
      * <p>能缓存的前提：返回值<b>与请求者身份无关</b>（不含 answer / judgeCase，
      * 也不读当前登录用户），否则把一个人的视图缓存给别人看就是数据泄露。
+     *
+     * <p>防穿透：题目详情是公开接口，对不存在 id 的探测每个请求都会打到数据库。
+     * 这里在查库前先看一眼"确认不存在"标记（短 TTL，见 {@link CacheNames#QUESTION_MISSING}），
+     * 标记在就直接拒绝，不再打库。查完确实不存在就补一个标记。
      */
     @Cacheable(cacheNames = CacheNames.QUESTION, key = "#id", sync = true)
     public QuestionVO getQuestionVo(Long id) {
+        if (isKnownMissing(id)) {
+            throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "题目不存在");
+        }
         Question question = questionMapper.selectById(id);
         if (question == null) {
+            markMissing(id);
             throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "题目不存在");
         }
         return toVO(question, questionTagService.listTagsByQuestionId(id));
@@ -132,6 +140,10 @@ public class QuestionCacheService {
      *
      * <p>所以这里的做法是：命中的直接取，没命中的<b>攒起来一次性批量查</b>，
      * 查完再逐条写回缓存。
+     *
+     * <p>⚠️ 手写的 get / put <b>不走</b> {@code CacheConfig} 里的 {@code CacheErrorHandler}
+     * （那个只拦注解式操作），必须自己 try-catch —— 否则 Redis 一挂，
+     * 注解的方法都还能优雅降级，偏偏列表页会 500。见 {@link #cacheGet} / {@link #cachePut}。
      */
     public List<QuestionVO> getQuestionVoBatch(List<Long> ids) {
         if (ids == null || ids.isEmpty()) {
@@ -144,7 +156,7 @@ public class QuestionCacheService {
         List<Long> missed = new ArrayList<>();
         for (int i = 0; i < ids.size(); i++) {
             Long id = ids.get(i);
-            QuestionVO cached = cache != null ? cache.get(id, QuestionVO.class) : null;
+            QuestionVO cached = cacheGet(cache, id);
             if (cached != null) {
                 slots[i] = cached;
             } else {
@@ -161,9 +173,7 @@ public class QuestionCacheService {
             for (Question q : rows) {
                 QuestionVO vo = toVO(q, tagsMap.getOrDefault(q.getId(), List.of()));
                 built.put(q.getId(), vo);
-                if (cache != null) {
-                    cache.put(q.getId(), vo);      // 顺手把这一批填进缓存
-                }
+                cachePut(cache, q.getId(), vo);   // 顺手把这一批填进缓存
             }
             for (int i = 0; i < ids.size(); i++) {
                 if (slots[i] == null) {
@@ -174,6 +184,72 @@ public class QuestionCacheService {
 
         // 过滤掉查不到的：骨架缓存可能比真实数据旧一拍（题目刚被删掉）
         return Arrays.stream(slots).filter(Objects::nonNull).toList();
+    }
+
+    // -------------------------------------------------------------- 手写缓存的降级封装
+
+    /**
+     * 手写读缓存，Redis 挂了返回 null（当未命中处理，继续查库）。
+     *
+     * <p>为什么不用注解的降级：{@code CacheErrorHandler} 只拦
+     * {@code @Cacheable} / {@code @CacheEvict} 这类注解式操作，
+     * 手写调用必须自己兜住 —— 这与 {@code JudgeServiceImpl#evictQuestionCache} 的处理一致。
+     */
+    private QuestionVO cacheGet(Cache cache, Long id) {
+        if (cache == null) {
+            return null;
+        }
+        try {
+            return cache.get(id, QuestionVO.class);
+        } catch (Exception e) {
+            log.warn("缓存读取失败，本条直接查库：cache={} id={}", cache.getName(), id, e);
+            return null;
+        }
+    }
+
+    /**
+     * 手写写缓存，Redis 挂了直接跳过（TTL 到期后自然回源，不影响业务）。
+     */
+    private void cachePut(Cache cache, Long id, QuestionVO vo) {
+        if (cache == null) {
+            return;
+        }
+        try {
+            cache.put(id, vo);
+        } catch (Exception e) {
+            log.warn("缓存写入失败，不影响业务：cache={} id={}", cache.getName(), id, e);
+        }
+    }
+
+    /**
+     * "确认不存在"标记是否在（防穿透，见 {@link CacheNames#QUESTION_MISSING}）。
+     * 查标记本身失败时按"不知道"处理 —— 继续正常查库，宁可多打一次库也不能误拒。
+     */
+    private boolean isKnownMissing(Long id) {
+        try {
+            Cache cache = cacheManager.getCache(CacheNames.QUESTION_MISSING);
+            if (cache == null) {
+                return false;
+            }
+            return cache.get(String.valueOf(id), String.class) != null;
+        } catch (Exception e) {
+            log.warn("查询缺失标记失败，按未标记处理：id={}", id, e);
+            return false;
+        }
+    }
+
+    /**
+     * 记一笔"这个 id 确实不存在"。失败同样无所谓：下次再查一遍库而已。
+     */
+    private void markMissing(Long id) {
+        try {
+            Cache cache = cacheManager.getCache(CacheNames.QUESTION_MISSING);
+            if (cache != null) {
+                cache.put(String.valueOf(id), String.valueOf(id));
+            }
+        } catch (Exception e) {
+            log.warn("记录缺失标记失败：id={}", id, e);
+        }
     }
 
     private QuestionVO toVO(Question question, List<String> tags) {

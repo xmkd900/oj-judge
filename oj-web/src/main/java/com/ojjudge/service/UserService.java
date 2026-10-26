@@ -45,6 +45,7 @@ public interface UserService extends IService<User> {
      */
     boolean updateMy(UserUpdateMyDTO userUpdateMyDTO);
 
+
     /**
      * 获取当前登录用户的脱敏信息
      */

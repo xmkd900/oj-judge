@@ -54,13 +54,14 @@ public class SecurityConfig {
     };
 
     /**
-     * 无需登录的 GET 接口：题目详情（脱敏）、标签列表
+     * 无需登录的 GET 接口：题目详情（脱敏）、标签列表、帖子列表
      */
     private static final String[] PUBLIC_GET_URLS = {
             "/api/question/get/vo",
             "/api/question/tags",
             // 题目下的评论，游客也能看（但只有登录的人才能发、才能点赞）
             "/api/post/list"
+            // 头像不在这里放行：它存在 MinIO 的匿名可读桶里，浏览器直接取图，不经过后端
     };
 
     private final JwtAuthenticationFilter jwtAuthenticationFilter;

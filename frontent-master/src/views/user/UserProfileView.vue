@@ -30,11 +30,39 @@
           />
         </a-form-item>
         <a-form-item field="userAvatar" label="头像">
-          <a-space direction="vertical" fill>
-            <a-input v-model="form.userAvatar" placeholder="头像图片地址" />
-            <a-avatar :size="64" :image-url="form.userAvatar || undefined">
-              {{ (form.userName || "?").slice(0, 1) }}
-            </a-avatar>
+          <a-space direction="vertical" fill size="medium">
+            <a-space size="medium">
+              <a-upload
+                :custom-request="doUploadAvatar"
+                :show-file-list="false"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+              >
+                <template #upload-button>
+                  <a-badge
+                    :offset="[-4, 4]"
+                    dot
+                    :dot-style="{ background: 'var(--primary-6)' }"
+                  >
+                    <a-avatar
+                      :size="64"
+                      :image-url="form.userAvatar || undefined"
+                      class="avatar-preview"
+                    >
+                      {{ (form.userName || "?").slice(0, 1) }}
+                    </a-avatar>
+                  </a-badge>
+                </template>
+              </a-upload>
+              <a-spin v-if="uploading" :size="18" />
+              <span v-else class="avatar-hint">
+                点击头像上传（点「保存」后生效）<br />jpg / png / webp / gif，2MB 以内
+              </span>
+            </a-space>
+            <a-input
+              v-model="form.userAvatar"
+              placeholder="也可以直接粘贴图片地址"
+              allow-clear
+            />
           </a-space>
         </a-form-item>
         <a-form-item field="userProfile" label="个人简介">
@@ -64,11 +92,48 @@ import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useStore } from "vuex";
 import message from "@arco-design/web-vue/es/message";
 import * as authApi from "@/api/auth";
+import { uploadAvatar } from "@/api/file";
 import { UserUpdateMyRequest } from "@/api/auth";
 import ACCESS_ENUM from "@/access/accessEnum";
 
 const store = useStore();
 const submitting = ref(false);
+const uploading = ref(false);
+
+/**
+ * Arco 自定义上传：自己发请求，成败通过 option 回调告知组件。
+ *
+ * 上传只是第一阶段：文件存为后端的临时对象，把预览地址填进表单。
+ * <b>此时头像还没生效</b> —— 用户点「保存」提交 updateMy 时，后端才把
+ * 临时对象转正并写库（见后端 updateMy 的注释）。所以这里刻意
+ * 不去动全局 store：右上角头像必须等保存成功后才变，用户传错了
+ * 点「重置」即可，什么都不会发生。
+ */
+const doUploadAvatar = (option: {
+  fileItem: { file?: File };
+  onSuccess: () => void;
+  onError: () => void;
+}) => {
+  const file = option.fileItem.file;
+  if (!file) {
+    option.onError();
+    return;
+  }
+  uploading.value = true;
+  uploadAvatar(file)
+    .then((url) => {
+      form.userAvatar = url;
+      option.onSuccess();
+      message.success("上传成功，点「保存」后生效");
+    })
+    .catch((error: any) => {
+      option.onError();
+      message.error("上传失败：" + (error?.message ?? "请稍后重试"));
+    })
+    .finally(() => {
+      uploading.value = false;
+    });
+};
 
 const loginUser = computed(() => store.state.user.loginUser ?? {});
 
@@ -135,3 +200,18 @@ const handleSubmit = async () => {
   }
 };
 </script>
+
+<style scoped>
+.avatar-preview {
+  cursor: pointer;
+  background: #f2f3f7;
+  color: #4e5969;
+  font-size: 24px;
+}
+
+.avatar-hint {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--color-text-3, #86909c);
+}
+</style>
