@@ -46,6 +46,51 @@
             <groupId>com.fasterxml.jackson.datatype</groupId>
             <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
+
+        <!--
+            链路追踪（com.ojjudge.common.trace 包）需要的依赖。
+            ⚠️ Spring 相关的全部是 provided：common 里只写"两边共用"的装配代码，
+            但不把 Web/AMQP 拖给别的模块 —— 消费方（两个服务）本来就有这些东西。
+        -->
+        <!-- MDC：traceId 的线程级存放 -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+        <!-- HTTP 入口过滤器 -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-web</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>jakarta.servlet</groupId>
+            <artifactId>jakarta.servlet-api</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- MQ 消息头的写入（生产）与读取（消费） -->
+        <dependency>
+            <groupId>org.springframework.amqp</groupId>
+            <artifactId>spring-rabbit</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!--
+            RabbitTemplateCustomizer 的装配接口。
+
+            ⚠️ Boot 4 换了地方：这两个类在 Boot 3 时位于
+               spring-boot-autoconfigure 的 org.springframework.boot.autoconfigure.amqp 包下，
+            Boot 4 拆成了独立的 jar，包也变成了
+               spring-boot-amqp 的 org.springframework.boot.amqp.autoconfigure。
+
+            更要注意的是 ContainerCustomizer：它现在在
+               org.springframework.amqp.rabbit.config（spring-rabbit 里），
+            不是 Spring Boot 的 —— 从 Boot 3 迁移过来时最容易 import 错这一个。
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-amqp</artifactId>
+            <scope>provided</scope>
+        </dependency>
     </dependencies>
 
     <build>

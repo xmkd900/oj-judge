@@ -42,6 +42,11 @@ spring:
 logging:
   level:
     com.ojjudge: info
+  # 每行日志带上 traceId（链路追踪见 com.ojjudge.common.trace 包的说明）：
+  # 一次提交在 web、MQ、判题服务、回写四跳的日志共用同一个 traceId，
+  # grep 一个号就能把整条链路的日志捞出来
+  pattern:
+    level: "%5p [${spring.application.name},%X{traceId:-}]"
 
 judge:
   sandbox:

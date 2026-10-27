@@ -1,7 +1,9 @@
 package com.ojjudge.judge;
 
+import com.ojjudge.common.trace.TraceMqConfig;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Import;
 
 /**
  * 判题服务入口。
@@ -13,6 +15,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * 它的生命周期由消息队列的监听器撑着 —— 有任务就干活，没任务就等着。
  */
 @SpringBootApplication
+@Import(TraceMqConfig.class)
 public class JudgeServiceApplication {
 
     public static void main(String[] args) {
