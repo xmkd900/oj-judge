@@ -5,9 +5,11 @@ import com.ojjudge.entity.PostThumb;
 import com.ojjudge.mapper.PostThumbMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -168,9 +170,15 @@ public class PostThumbCounter {
                 kv.put(key(e.getKey()), String.valueOf(e.getValue()));
             }
             stringRedisTemplate.opsForValue().multiSet(kv);
-            for (String k : kv.keySet()) {
-                stringRedisTemplate.expire(k, TTL);
-            }
+            // 用 pipeline 一次性发完所有 EXPIRE。
+            // 逐个调的话是 N 次网络往返 —— 一页 50 条帖子就是 51 次，
+            // 每次一个 RTT，加起来比写数据本身还慢。
+            stringRedisTemplate.executePipelined((RedisCallback<Object>) connection -> {
+                for (String k : kv.keySet()) {
+                    connection.expire(k.getBytes(StandardCharsets.UTF_8), TTL.toSeconds());
+                }
+                return null;
+            });
         } catch (Exception e) {
             log.debug("回填点赞数缓存失败（不影响本次返回）", e);
         }

@@ -11,6 +11,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
+import org.springframework.data.redis.cache.BatchStrategies;
+import org.springframework.data.redis.cache.RedisCacheWriter;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.serializer.JacksonJsonRedisSerializer;
 import org.springframework.data.redis.serializer.RedisSerializationContext;
@@ -150,7 +152,19 @@ public class CacheConfig implements CachingConfigurer {
         perCache.put(CacheNames.QUESTION_MISSING, cacheConfig(
                 Duration.ofSeconds(questionMissingTtlSeconds), stringSerializer()));
 
-        return RedisCacheManager.builder(connectionFactory)
+        // 这里刻意不走最简单的 builder(connectionFactory)。
+        //
+        // 清空缓存（@CacheEvict(allEntries = true)）时，默认的 RedisCacheWriter
+        // 用的是 BatchStrategies.keys() —— 也就是 KEYS 命令：
+        // 全库遍历、一次返回，单线程的 Redis 会被整个卡住，key 越多越久。
+        // 而且它是隐式的：写注解的人根本看不出底层发了 KEYS。
+        //
+        // 换成 scan(500)：分批迭代，单次耗时是常数级，不会占住 Redis。
+        // 这是 Spring Data Redis 官方提供的策略，不用自己造。
+        RedisCacheWriter scanWriter = RedisCacheWriter.nonLockingRedisCacheWriter(
+                connectionFactory, BatchStrategies.scan(500));
+
+        return RedisCacheManager.builder(scanWriter)
                 // 没在上面登记的缓存名会用这份默认配置（同样带 TTL，不会永生）。
                 // 它没有类型信息，只能退回 JDK 序列化 —— 真用到了，就把它登记进来。
                 .cacheDefaults(cacheConfig(Duration.ofMinutes(questionTtlMinutes),
