@@ -7,7 +7,8 @@ import com.ojjudge.mapper.PostMapper;
 import com.ojjudge.mapper.UserMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.Cacheable;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 
 import java.util.Collections;
@@ -49,29 +50,80 @@ public class PostCacheService {
 
     private final UserMapper userMapper;
 
+    private final CacheManager cacheManager;
+
+    private final SingleFlight singleFlight;
+
     /**
      * 取某道题下的全部帖子（按时间倒序）。
      *
      * @param questionId 题目 id；为 null 表示"不分题目"，这种情况不缓存
      */
     /**
-     * ⚠️ 这里<b>没有加 {@code sync = true}</b>，因为 Spring 不允许
-     * {@code sync} 和 {@code unless} 同时出现
-     * （会抛 {@code IllegalStateException: A sync=true operation does not support the unless attribute}）。
+     * ⚠️ 这里<b>刻意不用 {@code @Cacheable}</b>，改成手写缓存读写，原因有两个：
      *
-     * <p>两者权衡后留下了 {@code unless}：
-     * <ul>
-     *   <li>{@code unless} 防止帖子攒太多时把超大列表塞进缓存 —— 这是实打实的风险</li>
-     *   <li>{@code sync} 防击穿，但帖子列表就两条 SQL，
-     *       缓存过期瞬间有几个并发打库也扛得住，代价小得多</li>
-     * </ul>
+     * <ol>
+     *   <li><b>要防击穿，但 sync 用不了。</b>
+     *       {@code @Cacheable(sync = true)} 能防击穿，但它<b>不能和 unless 同时出现</b>
+     *       （Spring 会抛 {@code A sync=true operation does not support the unless attribute}）。
+     *       而下面"帖子太多就不缓存"这条必须保留，所以只能用 {@link SingleFlight} 自己实现。</li>
+     *   <li><b>sync 是本地锁，多实例下等于没锁。</b>
+     *       这个服务注册在 Nacos 上，实际可能跑多个实例；
+     *       本地锁各锁各的，实例越多同时打库的线程越多。
+     *       {@link SingleFlight} 用 Redis 锁，跨实例也只放一个线程进去。</li>
+     * </ol>
+     *
+     * <p>手写之后仍然和原来完全兼容：缓存名、key、失效方式都没变，
+     * 所以 {@code PostServiceImpl#evictPostList} 那边不用动。
      */
-    @Cacheable(cacheNames = CacheNames.POST_LIST,
-            key = "#questionId",
-            condition = "#questionId != null",
-            // 太多就不存，见 MAX_CACHED_POSTS
-            unless = "#result == null || #result.size() > " + MAX_CACHED_POSTS)
     public List<PostListItem> loadPostList(Long questionId) {
+        // 不分题目时没有稳定的 key，不缓存，直接查
+        if (questionId == null) {
+            return queryFromDb(null);
+        }
+
+        Cache cache = cacheManager.getCache(CacheNames.POST_LIST);
+        if (cache == null) {
+            return queryFromDb(questionId);   // 拿不到缓存就老实查库
+        }
+
+        List<PostListItem> cached = readCache(cache, questionId);
+        if (cached != null) {
+            return cached;
+        }
+
+        // 缓存没了 —— 同一道题只放一个线程去回源，其余的等它写完
+        return singleFlight.get(
+                "singleflight:post-list:" + questionId,
+                () -> readCache(cache, questionId),
+                () -> {
+                    // 双重检查：排队等锁的这段时间里，可能已经被前一个线程写好了
+                    List<PostListItem> again = readCache(cache, questionId);
+                    if (again != null) {
+                        return again;
+                    }
+                    List<PostListItem> items = queryFromDb(questionId);
+                    // 保留原来 unless 的语义：太大就不往缓存里塞
+                    if (items != null && items.size() <= MAX_CACHED_POSTS) {
+                        cache.put(questionId, items);
+                    }
+                    return items;
+                });
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<PostListItem> readCache(Cache cache, Long questionId) {
+        try {
+            return cache.get(questionId, List.class);
+        } catch (Exception e) {
+            // 缓存读不了（Redis 抖了 / 反序列化失败）不该让整个接口挂掉，
+            // 返回 null 走查库路径即可
+            log.warn("读取帖子列表缓存失败：questionId={}", questionId, e);
+            return null;
+        }
+    }
+
+    private List<PostListItem> queryFromDb(Long questionId) {
         // 注意 eq 的第一个参数是"是否加这个条件"：
         // questionId 为 null 时不能写成 eq("question_id", null)，
         // 那会变成 question_id IS NULL，一条都查不到。
