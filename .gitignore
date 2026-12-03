@@ -32,3 +32,22 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### 本地临时产物 ###
+.testrun/
+
+### 数据库大文件（17MB 的 mysqldump，不进版本库）
+# 建表用 sql/ 下的脚本；这些是本地备份
+backup.sql
+oj_data.sql
+
+### 学习笔记 / 个人记录（不对外）
+# CACHE-TUTORIAL.md / SANDBOX-TUTORIAL.md / SECURITY-TUTORIAL.md 是边做边写的
+# 教学式长文，属于个人学习产物，不放进仓库。
+# PERFORMANCE.md / MICROSERVICE.md / API.md 是项目文档，要提交。
+CACHE-TUTORIAL.md
+SANDBOX-TUTORIAL.md
+SECURITY-TUTORIAL.md
+.workbuddy/
+.zcode/
+

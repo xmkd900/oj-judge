@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -51,6 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   <li>{@code --network=none}    无网络</li>
  *   <li>{@code --memory / --memory-swap}  内存上限，OOM 会被 kill</li>
  *   <li>{@code --pids-limit}      防 fork 炸弹</li>
+ *   <li>{@code --user / --read-only / --cap-drop=ALL / no-new-privileges}
+ *       与一次性容器共用 {@link SandboxHardening} 的同一份定义</li>
  *   <li>判题命令仍由容器内的看门狗限时（见 DockerCodeSandbox 生成的 run.sh）</li>
  * </ul>
  * <p>唯一新增的风险是<b>容器复用可能留下残留</b>（上一次判题写的文件、没退干净的子进程）。
@@ -125,6 +128,25 @@ public class ContainerPool implements DisposableBean {
      */
     @Value("${judge.sandbox.work-dir:}")
     private String workDirRoot;
+
+    /**
+     * 容器内以哪个用户身份跑用户代码。与 {@link DockerCodeSandbox} 读同一个配置 ——
+     * 两处必须一致，否则池容器和一次性容器的安全口径会不一样。
+     */
+    @Value("${judge.sandbox.run-as-user:" + SandboxHardening.DEFAULT_RUN_AS_USER + "}")
+    private String runAsUser;
+
+    /**
+     * 是否把容器根文件系统挂成只读。与 {@link DockerCodeSandbox} 一致。
+     */
+    @Value("${judge.sandbox.read-only-rootfs:true}")
+    private boolean readOnlyRootfs;
+
+    /**
+     * 容器内可写临时区。与 {@link DockerCodeSandbox} 一致。
+     */
+    @Value("${judge.sandbox.tmpfs:" + SandboxHardening.DEFAULT_TMPFS + "}")
+    private String hardeningTmpfs;
 
     /** 镜像 key → 空闲容器名 */
     private final ConcurrentHashMap<String, LinkedBlockingQueue<String>> idle = new ConcurrentHashMap<>();
@@ -209,19 +231,26 @@ public class ContainerPool implements DisposableBean {
         try {
             Path root = resolveRoot();
             Path cache = Files.createDirectories(root.resolve(DockerCodeSandbox.CACHE_DIR_NAME));
-            Process process = new ProcessBuilder("docker", "run", "-d",
-                    "--network=none",
+
+            List<String> args = new ArrayList<>(List.of("docker", "run", "-d"));
+            args.addAll(List.of(
                     "--memory=" + maxMemoryMb + "m",
                     "--memory-swap=" + maxMemoryMb + "m",
                     "--pids-limit=" + pidsLimit,
-                    "--cpus=" + maxCpus,
+                    "--cpus=" + maxCpus));
+            // 与一次性容器共用同一份加固定义，避免两条创建路径出现安全口径差异
+            args.addAll(SandboxHardening.args(
+                    runAsUser, readOnlyRootfs, hardeningTmpfs, true));
+            args.addAll(List.of(
                     "--name", name,
                     "-v", mountArg(root, MOUNT_POINT),
                     "-v", mountArg(cache, DockerCodeSandbox.CACHE_MOUNT_POINT),
                     "-w", MOUNT_POINT,
                     "-e", "HOME=/tmp",
                     language.getImage(),
-                    "sleep", "infinity")
+                    "sleep", "infinity"));
+
+            Process process = new ProcessBuilder(args)
                     .redirectErrorStream(true)
                     .start();
             if (!process.waitFor(60, TimeUnit.SECONDS)) {

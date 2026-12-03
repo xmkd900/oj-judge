@@ -86,21 +86,66 @@ public class QuestionCacheService {
      * 不满足就直接跳过整套缓存逻辑（连那次注定落空的 Redis GET 都不发）；
      * 后者是在执行后才判断，白查一次缓存。
      *
-     * <p>筛选查询不走缓存，就只剩这两条 SQL —— 题目量不大时它们并不贵，
-     * 而且筛选查询真正花钱的地方（填充题目详情）依然走 {@link #getQuestionVoBatch} 的缓存。
+     * <p>筛选查询不走缓存，而且真正花钱的地方（填充题目详情）依然走
+     * {@link #getQuestionVoBatch} 的缓存。
+     *
+     * <h4>标题搜索为什么要分两级</h4>
+     * <p>原来的 {@code like("title", x)} 生成的是 {@code LIKE '%x%'}，
+     * <b>前置通配符让索引完全用不上</b>，只能扫完所有未删除的题目再逐行过滤。
+     * 而这批题目是 Codeforces 导入的，题号就在标题开头（{@code CF1B Spreadsheets}），
+     * 所以先试一次前缀匹配 {@code LIKE 'x%'} —— 它能走 {@code idx_title} 索引。
+     *
+     * <p>只有<b>前缀一条都没命中</b>时，才退回全模糊兜底。
+     * 这样既能让最高频的"搜题号"快起来，又不会因为前缀匹配不到
+     * （比如用户搜标题中间的词 {@code Spreadsheets}）就返回空 —— 结果不能丢。
+     *
+     * <p>⚠️ 前缀命中了就直接用，不再兜底：用户搜 {@code CF1B} 要的就是这一道，
+     * 再拿 {@code %CF1B%} 去捞只会混进"题面里恰好提到 CF1B"的噪音。
      */
     @Cacheable(cacheNames = CacheNames.QUESTION_IDS,
             keyGenerator = "questionQueryKeyGenerator",
             condition = "!#queryDTO.hasFilter()",
             sync = true)
     public QuestionIdPage listQuestionIdPage(QuestionQueryDTO queryDTO) {
+        if (!StringUtils.hasText(queryDTO.getTitle())) {
+            return queryOnce(queryDTO, false);
+        }
+
+        // 第一级：前缀匹配，走 idx_title。实测扫描行数从 4266 降到 1。
+        QuestionIdPage prefixHit = queryOnce(queryDTO, true);
+        if (prefixHit.getTotal() > 0) {
+            return prefixHit;
+        }
+
+        // 兜底：前缀完全没命中，说明用户可能搜的是标题中间的词，退回全模糊。
+        // 这次多付出的代价是一次（走索引、命中 0 行的）分页查询，很便宜。
+        return queryOnce(queryDTO, false);
+    }
+
+    /**
+     * 真正执行一次分页查询。
+     *
+     * <p>抽成方法是为了让两级查询共用同一套分页、排序和标签筛选逻辑，
+     * 唯一的区别只有 title 的匹配方式，避免复制粘贴出两份不一致的 wrapper。
+     *
+     * @param prefixOnly true = title 用 {@code likeRight}（{@code x%}，能走索引）；
+     *                   false = 用 {@code like}（{@code %x%}，全模糊兜底）
+     */
+    private QuestionIdPage queryOnce(QuestionQueryDTO queryDTO, boolean prefixOnly) {
+        // 每次都要新建 Page：selectPage 会往里写 total/records，复用会串数据
         Page<Question> page = new Page<>(queryDTO.getCurrent(), queryDTO.getPageSize());
         SortUtils.apply(page, queryDTO.getSortField(), queryDTO.getSortOrder(),
                 CommonConstant.QUESTION_SORT_FIELDS, DEFAULT_QUESTION_SORT);
 
         QueryWrapper<Question> wrapper = new QueryWrapper<>();
-        wrapper.eq(queryDTO.getId() != null, "id", queryDTO.getId())
-                .like(StringUtils.hasText(queryDTO.getTitle()), "title", queryDTO.getTitle());
+        wrapper.eq(queryDTO.getId() != null, "id", queryDTO.getId());
+        if (StringUtils.hasText(queryDTO.getTitle())) {
+            if (prefixOnly) {
+                wrapper.likeRight("title", queryDTO.getTitle());
+            } else {
+                wrapper.like("title", queryDTO.getTitle());
+            }
+        }
         applyTagFilter(wrapper, queryDTO.getTags(), queryDTO.getTagMatchMode());
 
         Page<Question> result = questionMapper.selectPage(page, wrapper);

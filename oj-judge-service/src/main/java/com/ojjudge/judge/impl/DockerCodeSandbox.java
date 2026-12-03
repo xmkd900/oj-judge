@@ -71,10 +71,18 @@ import java.util.stream.Stream;
  *   <li>{@code --network=none}  禁用网络，防外连 / 扫描内网</li>
  *   <li>{@code --memory}        限制内存，超限被 OOM kill（退出码 137）</li>
  *   <li>{@code --pids-limit}    限制进程数，防 fork 炸弹</li>
+ *   <li>{@code --user nobody}   <b>容器内不是 root</b>（见 {@link SandboxHardening}）</li>
+ *   <li>{@code --read-only}     根文件系统只读，篡改镜像内任何文件都会失败</li>
+ *   <li>{@code --cap-drop=ALL}  丢掉全部 Linux capabilities，无法挂载 / 改身份 / 发原始包</li>
+ *   <li>{@code no-new-privileges}  setuid 提权失效（{@code su} / {@code sudo} 都不可用）</li>
  *   <li>容器内看门狗        精确的每用例限时</li>
  *   <li>宿主机侧超时        {@code waitFor} + {@code destroyForcibly} + {@code docker rm -f}</li>
  *   <li>源码黑名单扫描    仅第一道廉价过滤，<b>不能当防线</b></li>
  * </ul>
+ *
+ * <p>⚠️ 用户代码的工作目录（bind mount 进来的判题目录）<b>必须可写</b>，
+ * 编译产物和输出文件都写在那里。{@code --read-only} 只作用于镜像层，不影响它。
+ * 这个目录判完即删，生命周期由本类管。
  *
  * <p>⚠️ Windows 上要让 Docker 能挂载判题目录，需在 Docker Desktop 里
  * 开启对应盘符的 File sharing，否则 {@code docker run} 会挂不上卷。
@@ -207,6 +215,34 @@ public class DockerCodeSandbox implements CodeSandbox {
     @Value("${judge.sandbox.work-dir:}")
     private String workDirRoot;
 
+    /**
+     * 容器内以哪个用户身份跑用户代码。默认 {@code 65534:65534}（nobody）。
+     *
+     * <p>留空则不加 {@code --user}，退回镜像默认用户（几乎都是 root）。
+     * <b>只在宿主机文件权限不允许 nobody 访问判题目录时才该清空</b> ——
+     * 那意味着用户代码以 root 运行，等于放弃了这一层防护。
+     */
+    @Value("${judge.sandbox.run-as-user:" + SandboxHardening.DEFAULT_RUN_AS_USER + "}")
+    private String runAsUser;
+
+    /**
+     * 是否把容器根文件系统挂成只读。
+     *
+     * <p>关掉的理由只有一个：某个镜像的工具链必须写镜像内的固定路径
+     * （比如把缓存硬编码到 {@code /usr/lib/...}）。目前四种语言都不需要，
+     * 所以默认开着。
+     */
+    @Value("${judge.sandbox.read-only-rootfs:true}")
+    private boolean readOnlyRootfs;
+
+    /**
+     * 容器内可写临时区（配合只读根文件系统）。
+     *
+     * <p>编译器、解释器都会往 {@code /tmp} 写中间文件，没有它只读根就完全跑不动。
+     */
+    @Value("${judge.sandbox.tmpfs:" + SandboxHardening.DEFAULT_TMPFS + "}")
+    private String hardeningTmpfs;
+
     private final ContainerPool pool;
 
     public DockerCodeSandbox(ContainerPool pool) {
@@ -245,6 +281,7 @@ public class DockerCodeSandbox implements CodeSandbox {
             Files.writeString(judgeDir.resolve("run.sh"),
                     buildRunScript(inputs.size(), perCaseMs(request.getTimeLimit()), language.getRunCommand()),
                     StandardCharsets.UTF_8);
+            makeWorldWritable(judgeDir);
 
             String memory = memoryLimit(request.getMemoryLimit());
             long memoryBytes = memoryLimitBytes(request.getMemoryLimit());
@@ -485,6 +522,20 @@ public class DockerCodeSandbox implements CodeSandbox {
     }
 
     /**
+     * 容器资源限制参数（内存 / 换页 / 进程数 / CPU）。
+     *
+     * <p>和 {@link SandboxHardening} 分开：那边是"安全边界"，这边是"公平性与稳定性"。
+     * 两件事的取舍依据不同，混在一起以后想调哪一个都得先读懂另一个。
+     */
+    private List<String> resourceArgs(String memory) {
+        return List.of(
+                "--memory=" + memory,
+                "--memory-swap=" + memory,
+                "--pids-limit=" + pidsLimit,
+                "--cpus=" + maxCpus);
+    }
+
+    /**
      * 一次性容器：跑完即销毁（{@code --rm}）。
      *
      * <p>参数用 List 传给 ProcessBuilder，<b>不做字符串拼接</b> ——
@@ -494,20 +545,25 @@ public class DockerCodeSandbox implements CodeSandbox {
                               long budgetMs, String memory)
             throws IOException, InterruptedException {
         String containerName = "oj-judge-" + UUID.randomUUID().toString().substring(0, 8);
-        Process process = new ProcessBuilder("docker", "run", "--rm",
-                        "--network=none",
-                        "--memory=" + memory,
-                        "--memory-swap=" + memory,
-                        "--pids-limit=" + pidsLimit,
-                        "--cpus=" + maxCpus,
-                        "--name", containerName,
-                        "-v", mountArg(resolveRoot(), MOUNT_POINT),
-                        "-v", mountArg(resolveCacheDir(), CACHE_MOUNT_POINT),
-                        "-w", workDir,
-                        "-e", "HOME=/tmp",
-                        language.getImage(),
-                        "sh", "-c", command)
-                .start();
+
+        // 资源限制 + 安全加固。两者的顺序无所谓，但必须都在镜像名之前 ——
+        // docker 把镜像名之后的一切都当作用户命令。
+        List<String> args = new ArrayList<>(List.of("docker", "run", "--rm"));
+        args.addAll(resourceArgs(memory));
+        args.addAll(SandboxHardening.args(
+                runAsUser, readOnlyRootfs, hardeningTmpfs, true));
+        args.addAll(List.of(
+                "--name", containerName,
+                "-v", mountArg(resolveRoot(), MOUNT_POINT),
+                "-v", mountArg(resolveCacheDir(), CACHE_MOUNT_POINT),
+                "-w", workDir,
+                // HOME 指向可写临时区：工具链会往 $HOME 写配置和缓存，
+                // 指到 /tmp 才不会在只读根文件系统上失败
+                "-e", "HOME=/tmp",
+                language.getImage(),
+                "sh", "-c", command));
+
+        Process process = new ProcessBuilder(args).start();
 
         // 没有 stdin 要喂（用例输入是文件），直接关掉，避免某些镜像一直等输入
         try (OutputStream os = process.getOutputStream()) {
@@ -564,6 +620,60 @@ public class DockerCodeSandbox implements CodeSandbox {
      */
     private Path createJudgeDir(String dirName) throws IOException {
         return Files.createDirectories(resolveRoot().resolve(dirName));
+    }
+
+    /**
+     * 把本次判题目录里已有的文件放开写权限，供容器内的非 root 用户使用。
+     *
+     * <h3>为什么需要这一步</h3>
+     * <p>容器现在以 {@code --user 65534}（nobody）运行，而判题目录是<b>宿主机</b>这边
+     * 建的 —— 在 Windows/Docker Desktop 上它通常表现为 root 拥有、755 权限。
+     * 于是 nobody 能读、但<b>不能写</b>，表现为：
+     * <ul>
+     *   <li>Python 报 {@code Permission denied: '__pycache__/main.pyc'}</li>
+     *   <li>C++ 写不出 {@code main}、Java 写不出 {@code Main.class}</li>
+     *   <li>更隐蔽的：{@code out_0.txt} 写不出来，判题结果莫名其妙变成运行错误</li>
+     * </ul>
+     *
+     * <p>这些错误看起来都像"用户代码有问题"，实际是权限配置问题 —— 必须由沙箱负责，
+     * 不能让用户去猜。
+     *
+     * <h3>为什么用「所有人可写」而不是改属主</h3>
+     * <p>改属主需要宿主机侧知道容器内的 uid/gid 映射，而 Docker Desktop 的
+     * 文件共享层并不可靠地支持这一点；{@code setPosixFilePermissions} 在 NTFS 上也常被忽略。
+     *
+     * <p>放开到 {@code rwxrwxrwx} 看起来粗，但<b>这个目录的生命周期只有一次判题</b>，
+     * 判完立即删除，里面只有用户自己的源码、本次的用例输入、以及输出文件 ——
+     * 没有任何"别人的东西"可被篡改。真正的隔离边界是容器（只读根 + 无网络 + 无 capability），
+     * 不是这个临时目录的权限位。
+     *
+     * <p>⚠️ 只对<b>已存在</b>的文件生效。容器运行期新建的文件（{@code out_i.txt} 等）
+     * 由容器内进程自己创建，属主就是那个 uid，不需要额外处理。
+     */
+    private void makeWorldWritable(Path dir) {
+        // 目录本身：rwxrwxrwx
+        setPermissionsQuietly(dir, "rwxrwxrwx");
+        // 目录里已经写好的文件（源码、用例输入、run.sh）：rw-rw-rw-
+        try (Stream<Path> files = Files.list(dir)) {
+            files.forEach(file -> setPermissionsQuietly(file, "rw-rw-rw-"));
+        } catch (Exception e) {
+            log.warn("放开判题目录权限失败（可能影响非 root 容器写入）：{}", dir, e);
+        }
+    }
+
+    /**
+     * 尽力设置 POSIX 权限，失败只记 debug。
+     *
+     * <p>Windows 上这一步通常是空操作（会被忽略），但 Docker Desktop 的文件共享层
+     * 会把挂载点统一映射成可写，所以两边行为都能跑通。
+     */
+    private void setPermissionsQuietly(Path path, String perms) {
+        try {
+            Files.setPosixFilePermissions(path,
+                    java.nio.file.attribute.PosixFilePermissions.fromString(perms));
+        } catch (UnsupportedOperationException | IOException e) {
+            log.debug("设置权限位被忽略（正常，Windows 上如此）：{}", path);
+        }
     }
 
     /**

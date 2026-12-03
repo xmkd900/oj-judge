@@ -68,6 +68,14 @@
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
+
+        <!-- 测试。判题服务的核心逻辑（run.sh 生成、安全参数、输出比对、状态判定）
+             基本是纯函数式的，不需要起 Spring 容器、也不需要 Docker，JUnit 就能覆盖。 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

@@ -84,17 +84,36 @@ public class SingleFlight {
     /**
      * 取一个值：缓存没有就只放一个线程去加载，其余的等结果。
      *
+     * <p><b>命中时不会碰锁</b> —— 这是刻意的：抢锁是一次 Redis {@code SET NX}，
+     * 释放又是一次 Lua EVAL。<b>缓存命中是这个方法最常走的路径</b>，
+     * 如果命中也要加锁解锁，就等于给每次读缓存白搭两次 Redis 往返，
+     * 而防击穿只在 miss 那一瞬间才有意义。
+     * （这一点是被 {@code SingleFlightTest#cacheHitSkipsLoader} 测出来的：
+     * 早期实现直接抢锁，命中时 loader 照样被调用。）
+     *
      * @param lockKey     按它加锁，一般是 "业务:key"
      * @param cacheReader 读缓存的动作
      * @param loader      加载动作（内部应包含双重检查 + 查库 + 回写缓存）
      * @return 最终的值
      */
     public <T> T get(String lockKey, Supplier<T> cacheReader, Supplier<T> loader) {
+        // 快路径：已经命中就直接返回，完全不需要进入锁的逻辑
+        T fast = cacheReader.get();
+        if (fast != null) {
+            return fast;
+        }
+
         String token = UUID.randomUUID().toString();
         boolean locked = tryLock(lockKey, token);
 
         if (locked) {
             try {
+                // 抢到锁之后再读一次缓存：等锁的这段时间里，前一个持有者
+                // 很可能已经写好了。不复查就等于白查一次库
+                T again = cacheReader.get();
+                if (again != null) {
+                    return again;
+                }
                 return loader.get();
             } finally {
                 unlock(lockKey, token);

@@ -58,10 +58,19 @@ public enum LanguageEnum {
      *   <li>{@code GOCACHE / GOPATH}：指到沙箱挂载的<b>持久化</b>工具链缓存。
      *       不指定的话每个新容器都是冷缓存，要重编一遍标准库 ——
      *       实测冷编译 14 秒、热编译 4 秒，冷编译的 fork 次数也多得多。</li>
+     *   <li>{@code GO111MODULE=off}<b>（2026-12 补，之前漏了，Go 判题全线失败）</b>：
+     *       Go 1.16 起默认开启 module 模式，而沙箱只会把 {@code main.go} 写进判题目录，
+     *       <b>没有 {@code go.mod}</b>。module 模式找不到模块就会直接报
+     *       {@code go: go.mod file not found} / {@code cannot find package}，
+     *       现象是<b>任何 Go 提交都编译失败</b>，而错误信息看起来像"用户代码有问题"，
+     *       极具误导性。
+     *       <br>两种修法：给每次判题生成一个 {@code go.mod}，或者关掉 module 模式。
+     *       选后者 —— 单文件判题没有依赖可言，不需要模块；而且不用往判题目录里
+     *       多写一个文件，也就少一个"用户代码可能篡改 build 配置"的面。</li>
      * </ul>
      */
     GO("go", "main.go", "golang:1.22-alpine",
-            "GOMAXPROCS=2 GOFLAGS=-buildvcs=false"
+            "GO111MODULE=off GOMAXPROCS=2 GOFLAGS=-buildvcs=false"
                     + " GOCACHE=/ojcache/go-build GOPATH=/ojcache/gopath"
                     + " go build -o main main.go",
             "./main",
