@@ -36,6 +36,17 @@
         }"
         @page-change="onPageChange"
       >
+      <!--
+        题目列：显示标题而不是 id。
+        只给 id 的话用户认不出是哪道题，得点进去才知道；标题本身可点，直达做题页。
+        题目被删除时退化成 "题目 #id"，不让整行显示空白。
+      -->
+      <template #question="{ record }">
+        <a-link v-if="record.questionId" @click="toQuestionPage(record)">
+          {{ record.questionTitle || `题目 #${record.questionId}` }}
+        </a-link>
+        <span v-else class="muted">已删除</span>
+      </template>
       <!-- 结论列：判完了就是 Accepted / 编译错误 / 超时……，没判完就显示"等待中/判题中" -->
       <template #status="{ record }">
         <a-space direction="vertical" size="mini">
@@ -79,6 +90,14 @@
       <template #createTime="{ record }">
         {{ formatDate(record.createTime) }}
       </template>
+      <!--
+        操作列：进详情页看源码。
+        列表不返回代码（一页 10 条代码几十 KB 且列表用不到），
+        所以"看代码"必须是一次主动跳转。
+      -->
+      <template #action="{ record }">
+        <a-link @click="toSubmitDetail(record)">查看详情</a-link>
+      </template>
     </a-table>
     </div>
   </div>
@@ -91,7 +110,6 @@ import {
   formatSubmitStatus,
   QuestionSubmitQueryRequest,
   QuestionSubmitVO,
-  QuestionVO,
 } from "@/api/question";
 import { formatDate } from "@/utils/date";
 import { formatMemory, formatTime } from "@/utils/format";
@@ -214,6 +232,10 @@ const columns = computed(() => {
       dataIndex: "id",
     },
     {
+      title: "题目",
+      slotName: "question",
+    },
+    {
       title: "编程语言",
       dataIndex: "language",
     },
@@ -226,17 +248,18 @@ const columns = computed(() => {
       slotName: "judgeInfo",
     },
     {
-      title: "题目 id",
-      dataIndex: "questionId",
-    },
-    {
       title: "创建时间",
       slotName: "createTime",
+    },
+    {
+      title: "操作",
+      slotName: "action",
     },
   ];
   // 列表已经收窄为只看自己的，这一列对普通用户恒等于自己，没有信息量
   if (isAdmin.value) {
-    list.splice(5, 0, { title: "提交者 id", dataIndex: "userId" });
+    // 插在「创建时间」之前，保持操作列始终在最右
+    list.splice(6, 0, { title: "提交者", dataIndex: "userAccount" });
   }
   return list;
 });
@@ -251,13 +274,22 @@ const onPageChange = (page: number) => {
 const router = useRouter();
 
 /**
- * 跳转到做题页面
- * @param question
+ * 跳到做题页（点题目标题）。
+ *
+ * <p>注意入参是**提交记录**而不是题目对象 —— 列表里没有完整 QuestionVO，
+ * 但从提交记录上已经能拿到 questionId，够用了。
  */
-const toQuestionPage = (question: QuestionVO) => {
-  router.push({
-    path: `/view/question/${question.id}`,
-  });
+const toQuestionPage = (record: QuestionSubmitVO) => {
+  if (record.questionId) {
+    router.push({ path: `/view/question/${record.questionId}` });
+  }
+};
+
+/**
+ * 跳到提交详情页看源码。
+ */
+const toSubmitDetail = (record: QuestionSubmitVO) => {
+  router.push({ path: `/question_submit/${record.id}` });
 };
 
 /**
@@ -280,6 +312,10 @@ const doSubmit = () => {
 
 .judge-meta {
   font-size: 12px;
+  color: var(--color-text-3, #86909c);
+}
+
+.muted {
   color: var(--color-text-3, #86909c);
 }
 

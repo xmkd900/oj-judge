@@ -11,6 +11,7 @@ import AddQuestionView from "@/views/question/AddQuestionView.vue";
 import ManageQuestionView from "@/views/question/ManageQuestionView.vue";
 import QuestionsView from "@/views/question/QuestionsView.vue";
 import QuestionSubmitView from "@/views/question/QuestionSubmitView.vue";
+import SubmitDetailView from "@/views/question/SubmitDetailView.vue";
 import ViewQuestionView from "@/views/question/ViewQuestionView.vue";
 import UserManageView from "@/views/admin/UserManageView.vue";
 
@@ -65,6 +66,20 @@ export const routes: Array<RouteRecordRaw> = [
     component: QuestionSubmitView,
     meta: {
       access: ACCESS_ENUM.USER,
+    },
+  },
+  {
+    // 提交详情：看源码、判题信息、题目入口。
+    // 用独立路由而不是弹窗 —— 几十上百行代码在弹窗里要来回滚，
+    // 而且独立 URL 可以直接分享/收藏到某一次提交。
+    path: "/question_submit/:id",
+    name: "提交详情",
+    component: SubmitDetailView,
+    props: true,
+    meta: {
+      // 和列表页一样需要登录；具体能看哪一条由后端判断（本人或管理员）
+      access: ACCESS_ENUM.USER,
+      hideInMenu: true,
     },
   },
   {

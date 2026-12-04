@@ -145,9 +145,17 @@ export interface QuestionSubmitQueryRequest {
 export interface QuestionSubmitVO {
   id?: number;
   questionId?: number;
+  /** 题目标题，列表页用来让用户认出是哪道题；题目被删除时为 null */
+  questionTitle?: string;
   userId?: number;
+  /** 提交者账号，管理员视角下有区分意义 */
+  userAccount?: string;
   language?: string;
-  /** 非本人/非管理员时为 null */
+  /**
+   * 源代码。
+   * 列表接口不返回（省带宽）；详情接口在「本人或管理员」时才返回值，
+   * 否则为 null。
+   */
   code?: string;
   /** 0 等待中 / 1 判题中 / 2 成功 / 3 失败 */
   status?: number;

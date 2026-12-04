@@ -19,11 +19,13 @@ import com.ojjudge.dto.QuestionSubmitAddDTO;
 import com.ojjudge.dto.QuestionSubmitQueryDTO;
 import com.ojjudge.dto.QuestionUpdateDTO;
 import com.ojjudge.entity.Question;
+import com.ojjudge.entity.User;
 import com.ojjudge.judge.event.SubmitCreatedEvent;
 import com.ojjudge.entity.QuestionSubmit;
 import com.ojjudge.exception.BusinessException;
 import com.ojjudge.mapper.QuesionMapper;
 import com.ojjudge.mapper.QuestionSubmitMapper;
+import com.ojjudge.mapper.UserMapper;
 import com.ojjudge.security.LoginUserDetails;
 import com.ojjudge.security.SecurityUtils;
 import com.ojjudge.service.QuestionService;
@@ -56,6 +58,8 @@ public class QuestionServiceImpl extends ServiceImpl<QuesionMapper, Question> im
     private static final String DEFAULT_SUBMIT_SORT = "createTime";
 
     private final QuestionSubmitMapper questionSubmitMapper;
+
+    private final UserMapper userMapper;
 
     private final QuestionTagService questionTagService;
 
@@ -317,9 +321,17 @@ public class QuestionServiceImpl extends ServiceImpl<QuesionMapper, Question> im
         }
 
         Page<QuestionSubmit> result = questionSubmitMapper.selectPage(page, wrapper);
+
+        // 批量填充展示字段（题目标题 / 提交者账号）。
+        // 用一次 IN 查询而不是逐条查 —— 一页 10 条就是 10 次往返，纯属浪费。
+        Map<Long, String> titleById = loadQuestionTitles(result.getRecords());
+        Map<Long, String> accountById = loadUserAccounts(result.getRecords());
+
         Page<QuestionSubmitVO> voPage = new Page<>(result.getCurrent(), result.getSize(), result.getTotal());
         voPage.setRecords(result.getRecords().stream()
-                .map(item -> toSubmitVO(item, current.getUserId(), admin))
+                // 列表页不返回代码：一页 10 条代码可能几十 KB，而列表根本用不到。
+                // 想看图代码点进详情页（GET /question_submit/get）。
+                .map(item -> toSubmitVO(item, current.getUserId(), admin, titleById, accountById, false))
                 .toList());
         return voPage;
     }
@@ -341,7 +353,50 @@ public class QuestionServiceImpl extends ServiceImpl<QuesionMapper, Question> im
         if (!admin && !submit.getUserId().equals(current.getUserId())) {
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "只能查看自己的提交记录");
         }
-        return toSubmitVO(submit, current.getUserId(), admin);
+        // 详情页要展示源码，所以这里 includeCode = true
+        return toSubmitVO(submit, current.getUserId(), admin,
+                loadQuestionTitles(List.of(submit)), loadUserAccounts(List.of(submit)), true);
+    }
+
+    // ------------------------------------------------------------------ 展示字段
+
+    /**
+     * 批量查题目标题：提交记录 → 题目 id 集合 → 一次 IN 查询。
+     *
+     * <p>已删除的题目查不到，对应记录显示为空（前端会退化成 "题目 #id"）。
+     * 这是有意为之：提交记录不该因为题目被删就显示不出来。
+     */
+    private Map<Long, String> loadQuestionTitles(List<QuestionSubmit> submits) {
+        List<Long> ids = submits.stream()
+                .map(QuestionSubmit::getQuestionId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        return this.listByIds(ids).stream()
+                .filter(q -> q.getTitle() != null)
+                .collect(java.util.stream.Collectors.toMap(
+                        Question::getId, Question::getTitle, (a, b) -> a));
+    }
+
+    /**
+     * 批量查提交者账号。
+     */
+    private Map<Long, String> loadUserAccounts(List<QuestionSubmit> submits) {
+        List<Long> ids = submits.stream()
+                .map(QuestionSubmit::getUserId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        return userMapper.selectByIds(ids).stream()
+                .filter(u -> u.getUserAccount() != null)
+                .collect(java.util.stream.Collectors.toMap(
+                        User::getId, User::getUserAccount, (a, b) -> a));
     }
 
     // ------------------------------------------------------------------ 工具
@@ -454,14 +509,26 @@ public class QuestionServiceImpl extends ServiceImpl<QuesionMapper, Question> im
         wrapper.in("id", ids);
     }
 
-    private QuestionSubmitVO toSubmitVO(QuestionSubmit submit, Long currentUserId, boolean admin) {
+    /**
+     * 组装提交记录视图。
+     *
+     * @param includeCode 是否带上源码。
+     *                    列表页传 false（省带宽），详情页传 true（用户就是要看代码）。
+     *                    无论哪个值，都还有一层「本人或管理员」的权限判断兜底。
+     */
+    private QuestionSubmitVO toSubmitVO(QuestionSubmit submit, Long currentUserId, boolean admin,
+                                        Map<Long, String> titleById,
+                                        Map<Long, String> accountById,
+                                        boolean includeCode) {
         QuestionSubmitVO vo = new QuestionSubmitVO();
-        BeanUtils.copyProperties(submit, vo);
+        BeanUtils.copyProperties(submit, vo, "code");
         vo.setJudgeInfo(jsonUtils.toObject(submit.getJudgeInfo(), JudgeInfo.class));
+        vo.setQuestionTitle(titleById.get(submit.getQuestionId()));
+        vo.setUserAccount(accountById.get(submit.getUserId()));
+
         // 代码只对提交者本人和管理员可见
-        if (!admin && !submit.getUserId().equals(currentUserId)) {
-            vo.setCode(null);
-        }
+        boolean canSeeCode = admin || submit.getUserId().equals(currentUserId);
+        vo.setCode(includeCode && canSeeCode ? submit.getCode() : null);
         return vo;
     }
 
