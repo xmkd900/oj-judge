@@ -5,7 +5,7 @@ Java 后端（Spring Boot 4 / Java 21）+ Vue 3 前端，判题跑在 Docker 沙
 
 <table>
 <tr><td><b>后端</b></td><td>Spring Boot 4.1 · Java 21 · MyBatis-Plus · Spring Security + JWT</td></tr>
-<tr><td><b>中间件</b></td><td>MySQL 8 · Redis · RabbitMQ · Nacos · MinIO</td></tr>
+<tr><td><b>中间件</b></td><td>MySQL 8 · Redis · RabbitMQ · MinIO</td></tr>
 <tr><td><b>判题</b></td><td>Docker 沙箱（Java / C++ / Go / Python），容器池 + 预热</td></tr>
 <tr><td><b>前端</b></td><td>Vue 3 · TypeScript · Arco Design · Monaco Editor · Vite</td></tr>
 <tr><td><b>规模</b></td><td>~8,300 行 Java / 117 个类 · ~2,900 行 Vue · 10,895 道题真实数据</td></tr>
@@ -18,9 +18,9 @@ Java 后端（Spring Boot 4 / Java 21）+ Vue 3 前端，判题跑在 Docker 沙
 - [这个项目解决什么问题](#这个项目解决什么问题)
 - [架构](#架构)
 - [四个值得看的技术点](#四个值得看的技术点)
-- [跑起来](#跑起来)
-- [测试](#测试)
-- [实测数据](#实测数据)
+- [跑起来](#跑起来)（Docker Compose 一键 / 本地运行）
+- [测试](#测试)（60 项单测 + 31 项端到端）
+- [实测数据](#实测数据)（含水平扩容验证）
 - [已知局限](#已知局限)
 
 ---
@@ -68,8 +68,13 @@ Java 后端（Spring Boot 4 / Java 21）+ Vue 3 前端，判题跑在 Docker 沙
                                      │  ├ Docker 沙箱（五层隔离）   │
                                      │  └ 不连业务数据库            │
                                      └────────────────────────────┘
-                                        Nacos :8848 服务注册
+                                       可水平扩容：多开几个实例，
+                                       MQ 自动把任务均摊给它们
 ```
+
+**没有注册中心。** 两个服务只通过 RabbitMQ 通信，不存在远程调用，
+所以不需要服务发现（`@FeignClient` / `DiscoveryClient` 全项目零引用）。
+水平扩容靠的是队列天然分摊，不是注册中心 —— 这一点已实测验证，见下方「扩容」。
 
 **消息契约放在 `oj-common`**，两个服务共用同一份定义 —— 各写一份的话，
 改了一边忘了另一边，消息会悄悄投丢，而且没有任何编译期提示。
@@ -216,12 +221,40 @@ Go 实测冷编译 14 秒、热编译 4 秒。池借不到容器会自动退回�
 ### 依赖
 
 - JDK 21（**不是 17**，Maven 默认可能指向 17，注意 `JAVA_HOME`）
-- Docker Desktop（判题必需，且需开启判题目录所在盘符的 File sharing）
-- MySQL 8 / Redis / RabbitMQ / Nacos / MinIO
+- Docker Desktop（判题必需）
 
-### 中间件（任选其一）
+### 方式一：Docker Compose（推荐）
 
-自己装，或者用 Docker：
+一条命令起全部（MySQL / Redis / RabbitMQ / MinIO / 两个服务）：
+
+```bash
+# 先拉好判题镜像
+docker pull eclipse-temurin:21-jdk gcc:13 golang:1.22-alpine python:3.12-slim
+
+docker compose up -d --build
+```
+
+起来之后：
+
+| 入口 | 地址 |
+|---|---|
+| 接口 | http://localhost:8121 |
+| RabbitMQ 控制台 | http://localhost:15672（guest / guest） |
+| MinIO 控制台 | http://localhost:9001（minioadmin / minioadmin） |
+
+首次启动会自动建库、建表、建索引（`db-init` 服务）和准备判题目录
+（`workdir-init` 服务）。
+
+> ⚠️ **判题服务要挂 Docker socket**。它判题时执行 `docker run` 起沙箱容器，
+> 所以镜像里装了 Docker CLI，并挂载 `/var/run/docker.sock`（docker-outside-of-docker）。
+> 这让它实际使用**宿主机**的 Docker，因此判题目录用宿主机绝对路径
+> `/opt/oj-judge`（两侧路径必须一致）。
+>
+> 本地开发可以接受，**生产环境应把判题放到独立节点**，而不是和主服务共用 Docker。
+
+### 方式二：本地运行（开发调试用）
+
+中间件自己装，或者用 Docker 单独起：
 
 ```bash
 docker run -d --name mysql   -p 3306:3306 -e MYSQL_ROOT_PASSWORD=123456 mysql:8.0
@@ -229,10 +262,9 @@ docker run -d --name redis   -p 6379:6379 redis:8-alpine
 docker run -d --name rabbit  -p 5672:5672 -p 15672:15672 rabbitmq:3-management
 docker run -d --name minio   -p 9000:9000 -p 9001:9001 \
   -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin minio/minio server /data
-# Nacos 用官方 standalone 镜像
 ```
 
-### 判题镜像
+判题镜像：
 
 ```bash
 docker pull eclipse-temurin:21-jdk   # Java
@@ -241,20 +273,19 @@ docker pull golang:1.22-alpine       # Go
 docker pull python:3.12-slim         # Python
 ```
 
-### 数据库
+建库：
 
 ```bash
 mysql -uroot -p123456 -e "CREATE DATABASE IF NOT EXISTS oj DEFAULT CHARSET utf8mb4"
-mysql -uroot -p123456 oj < sql/oj_schema.sql          # 建表
-mysql -uroot -p123456 oj < sql/oj_index.sql           # 索引
-mysql -uroot -p123456 oj < sql/oj_accepted_migration.sql   # 通过记录表 + 回填
+mysql -uroot -p123456 oj < sql/oj_schema.sql
+mysql -uroot -p123456 oj < sql/oj_index.sql
+mysql -uroot -p123456 oj < sql/oj_accepted_migration.sql
 ```
 
-### 启动
+启动：
 
 ```bash
 export JAVA_HOME=/path/to/jdk-21
-
 mvn clean install -DskipTests
 
 # 终端 1：判题服务（无业务接口，只消费 MQ）
@@ -284,12 +315,11 @@ UPDATE `user` SET user_role = 'admin' WHERE user_account = '你的账号';
 
 ### 配置
 
-数据库密码、JWT 密钥等在 [`application.yml`](oj-web/src/main/resources/application.yml)。
-**上生产务必换掉**，或用环境变量覆盖：
+数据库、Redis、RabbitMQ、MinIO 的地址都支持环境变量覆盖
+（见 [`application.yml`](oj-web/src/main/resources/application.yml)），
+所以同一份 jar 既能连 localhost 也能连容器里的服务名。
 
-```bash
-export RABBIT_HOST=... NACOS_ADDR=... MINIO_ENDPOINT=...
-```
+**上生产务必换掉** JWT 密钥与数据库密码。
 
 ---
 
@@ -328,16 +358,21 @@ mvn test
 ```bash
 # 两个服务都起来之后
 python oj-web/src/test/resources/e2e_test.py
+
+# 如果服务不在 8121（比如 compose 里映射到别的端口）
+E2E_BASE=http://127.0.0.1:18121 python oj-web/src/test/resources/e2e_test.py
 ```
 
 覆盖注册 / 登录 / 令牌 / 题目 / 提交 / 四种语言真实判题
 （AC / WA / CE / TLE / **内存超限与超时的区分** / 危险代码）/ 限流 / 帖子 / 点赞幂等。
 判题是真的起容器跑的，不是 mock。
 
+**本地 `java -jar` 和 Docker Compose 两种部署方式都跑过 31/31。**
+
 ### 压测
 
 ```bash
-cd .workbuddy/bench
+cd bench
 python bench.py --name A --method POST --path "/api/question/list/page/vo" \
   --body '{"current":1,"pageSize":15}' --threads 64 --duration 30 --warmup 8
 ```
@@ -373,6 +408,27 @@ python bench.py --name A --method POST --path "/api/question/list/page/vo" \
 **BCrypt 的 168 QPS 不是缺陷**：cost 10 单次约 100ms 是安全特性，
 说明登录接口必须限流、也不能作为高频接口开放。
 
+### 水平扩容：判题服务 1 → 2 实例
+
+这是"为什么值得拆微服务"最直接的答案。方法：提交**固定 40 个**判题任务，
+等队列排空，测总耗时。
+
+| 配置 | 判题耗时 | 吞吐 | 相对提升 |
+|---|---|---|---|
+| 1 实例 | 66.0s | **0.606 题/秒** | — |
+| 2 实例 | 40.5s / 40.1s（两轮） | **0.989 / 0.998 题/秒** | **×1.63** |
+
+**任务分布是精确的 50/50**：双实例期间两个实例各判了 40 条。
+
+> 为什么不是 ×2：宿主机 CPU 是共享的，两个实例的容器池会争抢同一批核心。
+> 吞吐接近翻倍说明瓶颈确实在"能并行起多少个沙箱"，这也正是拆分想解决的问题。
+>
+> 扩容**不需要注册中心** —— 多起一个进程，RabbitMQ 就自动把队列里的任务
+> 分给它。这就是删掉 Nacos 之后扩容依然成立的原因。
+>
+> ⚠️ 多实例时要把 `judge.recovery.enabled` 设为 false，
+> 否则一个实例启动时会把另一个正在判的记录标成异常。
+
 ---
 
 ## 已知局限
@@ -386,9 +442,16 @@ python bench.py --name A --method POST --path "/api/question/list/page/vo" \
    前缀索引已覆盖最高频的搜题号场景，引 ES 会带来双写一致性和同步延迟，属于过度设计。
 3. **沙箱黑名单只是第一道廉价过滤** —— 字符串匹配能被绕过（拼字符串、反射）。
    真正的边界是容器，不是黑名单。代码里也这么注释了。
-4. **单机部署** —— 没有 Dockerfile / docker-compose / CI。中间件要自己装。
+4. **没有 CI** —— 有 Dockerfile 和 compose，但还没有 GitHub Actions。
 5. **前端基于开源模板改造** —— 不是从零写的，主要在对接接口和调整交互。
 6. **`judge.recovery.enabled` 多实例时必须关掉** —— 另一个实例可能正在判那些记录。
+7. **容器池按实例独立** —— 2 个判题实例 = 2 套池（4 语言 × 2 = 8 个容器），
+   内存要按实例数翻倍预估。池本身是"用内存换启动延迟"的优化，可关。
+8. **HikariCP 默认 10 连接是瓶颈** —— 连发登录（BCrypt 约 100ms/次）会把连接池打满。
+   生产需要调 `maximum-pool-size`，或给登录单独限流。
+9. **判题服务以 root 运行**（compose 场景）—— 因为它要访问 docker.sock，
+   而 docker 组 gid 因主机而异。用户代码的隔离仍在沙箱容器内完成。
+   生产应把判题放到独立节点。
 
 ---
 
@@ -397,6 +460,9 @@ python bench.py --name A --method POST --path "/api/question/list/page/vo" \
 ```
 oj-judge/
 ├── pom.xml                   父 POM（packaging=pom，只做版本管理）
+├── Dockerfile                两阶段构建，MODULE 参数区分两个服务
+├── docker-compose.yml        一键启动全套
+├── docker-compose.verify.yml 端口偏移的覆盖文件（本机已有中间件时验证用）
 ├── oj-common/                消息契约 + 共享枚举（两边都要用，且只有这些）
 │   └── judge/
 │       ├── LanguageEnum      四种语言的镜像/编译/运行命令

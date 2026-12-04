@@ -68,7 +68,7 @@ public class PostCacheService {
      *       （Spring 会抛 {@code A sync=true operation does not support the unless attribute}）。
      *       而下面"帖子太多就不缓存"这条必须保留，所以只能用 {@link SingleFlight} 自己实现。</li>
      *   <li><b>sync 是本地锁，多实例下等于没锁。</b>
-     *       这个服务注册在 Nacos 上，实际可能跑多个实例；
+     *       这个服务可能多实例部署（不需要注册中心，前面挂负载均衡即可）；
      *       本地锁各锁各的，实例越多同时打库的线程越多。
      *       {@link SingleFlight} 用 Redis 锁，跨实例也只放一个线程进去。</li>
      * </ol>

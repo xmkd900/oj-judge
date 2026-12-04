@@ -1,0 +1,40 @@
+# =============================================================================
+# 隔离验证用的 override —— 只在"本机已有中间件在跑，想验证 compose 本身"时使用。
+#
+# 用法（在 WSL/Linux 里）：
+#   docker compose -f docker-compose.yml -f docker-compose.verify.yml \
+#     -p ojverify up -d --build
+#
+# 做了什么：
+#   - 所有对外端口都 +10000，避开本机已占用的 3306/6379/5672/9000/8121/8122
+#   - 命名卷加前缀，不和正式环境的数据混在一起
+#
+# 注意：这不是给人日常用的，正式使用请直接 docker compose up。
+# =============================================================================
+
+services:
+  mysql:
+    ports: !override
+      - "13306:3306"
+
+  redis:
+    ports: !override
+      - "16739:6379"
+
+  rabbitmq:
+    ports: !override
+      - "15673:5672"
+      - "25672:15672"
+
+  minio:
+    ports: !override
+      - "19000:9000"
+      - "19001:9001"
+
+  oj-web:
+    ports: !override
+      - "18121:8121"
+
+  oj-judge-service:
+    ports: !override
+      - "18122:8122"

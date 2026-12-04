@@ -3,18 +3,22 @@ server:
 
 spring:
   application:
-    # 注册到 Nacos 时用的名字。判题服务那边是 oj-judge-service。
+    # 服务名。不再注册到任何注册中心，它的作用是：
+    # 1) 日志格式里的那个位置（logging.pattern.level 的 %X 旁边）
+    # 2) 多实例部署时区分日志来源
     name: oj-web
 
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://localhost:3306/oj?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
-    username: root
-    password: 123456
+    # 用环境变量覆盖：容器里数据库不叫 localhost 而叫 mysql（服务名）。
+    # 默认值保持本地开发的原样，所以不设环境变量时行为完全不变。
+    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3306/oj?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false}
+    username: ${SPRING_DATASOURCE_USERNAME:root}
+    password: ${SPRING_DATASOURCE_PASSWORD:123456}
 
   data:
     redis:
-      host: localhost
+      host: ${REDIS_HOST:localhost}
       port: 6379
       # 刷新令牌、访问令牌黑名单都存在 db0
       database: 0
@@ -27,15 +31,6 @@ spring:
     password: ${RABBIT_PASS:guest}
     publisher-confirm-type: correlated
     publisher-returns: true
-
-  cloud:
-    nacos:
-      # 注册地址。
-      # 实测：WSL2 会把容器端口转发到 Windows 的 localhost 上，
-      # 所以这里用 localhost 就能连上（拿 WSL 那个 192.168.x.x 反而连不通）。
-      # 换环境时启动时加 --spring.cloud.nacos.discovery.server-addr=host:8848 覆盖。
-      discovery:
-        server-addr: ${NACOS_ADDR:localhost:8848}
 
   servlet:
     multipart:
@@ -90,7 +85,7 @@ cors:
   #    表现是「所有接口都失败、页面一片空白」且控制台只有 CORS 报错，极难定位。
   # 注意：@Value 注入 List<String> 只认**逗号分隔字符串**，
   # 写成 YAML 列表（- xxx）会导致启动时 Could not resolve placeholder
-  allowed-origins: http://localhost:8080,http://localhost:8081,http://localhost:5173
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:8080,http://localhost:8081,http://localhost:5173}
 
 logging:
   level:
@@ -135,4 +130,4 @@ judge:
   # 再也没人管。开启后启动时把它们标记成「判题服务异常」，用户重新提交即可。
   # ⚠️ 多实例部署时必须关掉 —— 另一个实例可能正在判这些记录。
   recovery:
-    enabled: true
+    enabled: ${JUDGE_RECOVERY_ENABLED:true}

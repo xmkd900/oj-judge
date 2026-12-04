@@ -9,12 +9,16 @@ oj-judge 端到端功能回归测试。
 用法：python e2e_test.py
 """
 import json
+import os
 import sys
 import time
 import urllib.request
 import urllib.error
 
-BASE = "http://127.0.0.1:8121"
+# 默认打本机 8121（java -jar 启动的方式）。
+# 用 docker compose 跑时端口可能不同，用 E2E_BASE 覆盖即可：
+#   E2E_BASE=http://127.0.0.1:18121 python e2e_test.py
+BASE = os.environ.get("E2E_BASE", "http://127.0.0.1:8121").rstrip("/")
 
 PASS, FAIL, SKIP = [], [], []
 
@@ -130,14 +134,23 @@ def main():
     # ------------------------------------------------------------------ 题目
     section("题目模块")
     r = call("POST", "/api/question/list/page/vo", {"current": 1, "pageSize": 5})
-    check("题目列表（游客可访问）", r.get("code") == 0 and len(r["data"]["records"]) > 0,
-          str(r)[:200])
+    # 空库（新部署的 compose 环境）时列表为空是**正常**的，不算失败。
+    # 这个脚本要能同时跑在"有百万数据的开发库"和"刚初始化的空库"上。
+    empty_db = (r.get("code") == 0 and not r["data"].get("records"))
+    check("题目列表（游客可访问）", r.get("code") == 0, str(r)[:200])
+    if empty_db:
+        SKIP.append("题目详情 / 搜索（空库）")
+        print("  SKIP  题目详情与搜索 —— 库里还没有题目")
+        sample_id = None
+    else:
+        sample_id = r["data"]["records"][0]["id"]
 
-    r = call("GET", "/api/question/get/vo?id=1")
-    check("题目详情", r.get("code") == 0 and r["data"]["id"] == 1, str(r)[:200])
+    if sample_id is not None:
+        r = call("GET", "/api/question/get/vo?id=%d" % sample_id)
+        check("题目详情", r.get("code") == 0, str(r)[:200])
 
-    r = call("GET", "/api/question/get/vo?id=999999999")
-    check("不存在题目返回错误而非崩溃", r.get("code") != 0, str(r)[:200])
+        r = call("GET", "/api/question/get/vo?id=999999999")
+        check("不存在题目返回错误而非崩溃", r.get("code") != 0, str(r)[:200])
 
     r = call("GET", "/api/question/tags")
     check("标签列表", r.get("code") == 0, str(r)[:200])
@@ -343,6 +356,8 @@ def main():
 
     # ------------------------------------------------------------------ 帖子
     section("帖子与点赞")
+    # 发帖必须挂在某道题下，所以这里用本轮新建的那道题；
+    # 如果连建题都没成功（比如没有管理员），就跳过而不是报失败。
     if question_id:
         r = call("POST", "/api/post/add", {
             "questionId": question_id,
@@ -367,10 +382,17 @@ def main():
                 mine = [p for p in records if p.get("id") == post_id]
                 thumb = mine[0].get("thumbNum") if mine else None
                 check("重复点赞只计一次", thumb == 1, "thumbNum=%s" % thumb)
+    else:
+        SKIP.append("帖子与点赞（本轮未建成题目）")
+        print("  SKIP  帖子与点赞 —— 本轮没有可用的题目")
 
     # ------------------------------------------------------------------ 汇总
     print("\n" + "=" * 60)
-    print("通过 %d  失败 %d" % (len(PASS), len(FAIL)))
+    print("通过 %d  失败 %d  跳过 %d" % (len(PASS), len(FAIL), len(SKIP)))
+    if SKIP:
+        print("\n跳过项（环境所限，不是缺陷）：")
+        for s in SKIP:
+            print("  - %s" % s)
     if FAIL:
         print("\n失败项：")
         for name, detail in FAIL:

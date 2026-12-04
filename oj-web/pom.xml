@@ -103,23 +103,19 @@
         </dependency>
 
         <!--
-            Nacos 注册中心。
+            ⚠️ 这里<b>刻意没有 Nacos</b>。
 
-            注意这里只放了 discovery，<b>没放 config</b>：
-            spring-cloud-starter-alibaba-nacos-config 一旦出现在 classpath 里，
-            就要求配置 spring.config.import=nacos:...，否则应用直接启动失败。
-            也就是说"用配置中心"会额外要求 Nacos 里真的有对应的配置文件，
-            我们目前只想要"能被发现"，所以只引 discovery。
-        -->
-        <dependency>
-            <groupId>com.alibaba.cloud</groupId>
-            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
-        </dependency>
-        <!--
-        <dependency>
-            <groupId>com.alibaba.cloud</groupId>
-            <artifactId>spring-cloud-starter-alibaba-nacos-config</artifactId>
-        </dependency>
+            早期引入过 spring-cloud-starter-alibaba-nacos-discovery，但查下来
+            全项目没有任何一行代码用它：没有 @FeignClient、没有 @LoadBalanced、
+            没有 DiscoveryClient，两个服务之间只通过 RabbitMQ 收发消息
+            （judge-service 连一个 @RestController 都没有，web 从没"调用"过它）。
+
+            也就是说，注册中心唯一的作用是"在 Nacos 控制台里显示成在线"，
+            零功能收益、纯运维负担 —— 启动还要多拉一个中间件。所以删掉。
+
+            删掉之后扩容依然成立：判题服务是无状态的，多开几个实例，
+            RabbitMQ 会把队列里的任务均摊给它们（实测 2 实例任务分布 50/50，
+            吞吐 0.61 → 0.99 题/秒）。水平扩容靠的是队列，不是服务发现。
         -->
 
         <!-- MinIO 客户端：头像对象存储。换了存储后端时只动 FileServiceImpl，业务代码不感知 -->

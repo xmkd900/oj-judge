@@ -100,13 +100,11 @@ JudgeMqConstants { EXCHANGE = "oj.judge.exchange", QUEUE_TASK, QUEUE_RESULT, ...
 ### 依赖的中间件
 
 ```bash
-# RabbitMQ（判题任务与结果的通道）
+# RabbitMQ（判题任务与结果的通道）—— 只需要这一个
 docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management
-
-# Nacos（注册中心，可选 —— 见下）
-docker run -d --name nacos -p 8848:8848 \
-  -e MODE=standalone nacos/nacos-server:latest
 ```
+
+**不需要 Nacos。** 早期版本引过它，后来删了 —— 原因见第 5 节。
 
 ### 构建与启动
 
@@ -120,72 +118,70 @@ java -jar oj-judge-service/target/oj-judge-service-0.0.1-SNAPSHOT.jar
 java -jar oj-web/target/oj-web-0.0.1-SNAPSHOT.jar
 ```
 
-### 实测：两个判题实例分摊任务
+也可以用 `docker compose up -d --build` 一把起全套（见根目录 README）。
 
-起两个 `oj-judge-service` 实例，RabbitMQ 管理界面显示 `oj.judge.task` 队列
-**消费者 = 2**，10 个判题任务被分摊成 7 + 3：
+### 实测：两个判题实例分摊任务（2026-12-04 重跑）
 
-```
-任务队列：消费者=2（两个实例各 1 个）
-第 16 秒：队列已清空
-实例 1 处理 7 个 / 实例 2 处理 3 个
-```
+起两个 `oj-judge-service` 实例，队列消费者变成 4（每个实例 `concurrency: 2`），
+提交 **40 个**判题任务，测到队列排空：
+
+| 配置 | 判题耗时 | 吞吐 |
+|---|---|---|
+| 1 实例 | 66.0s | 0.606 题/秒 |
+| 2 实例 | 40.5s / 40.1s（两轮） | **0.989 / 0.998 题/秒** |
+
+**两个实例各判了 40 条，分布精确 50/50。**
 
 这就是"独立扩容"能落地的证据：判题服务无状态，想加几个实例就加几个，
 RabbitMQ 自动把任务分给它们。比赛时判题量暴涨，就靠多加实例扛。
 
-### Nacos 已接入（注册中心）
+> 为什么不是 ×2：宿主机 CPU 共享，两个实例的容器池争抢同一批核心。
+> ×1.63 说明瓶颈确实在"能并行起多少个沙箱"，也正是拆分要解决的问题。
+>
+> ⚠️ 多实例时把 `judge.recovery.enabled` 设为 false。
 
-```bash
-docker run -d --name nacos --restart unless-stopped \
-  -e MODE=standalone -e NACOS_AUTH_ENABLE=false \
-  -p 8848:8848 -p 9848:9848 -p 9849:9849 \
-  nacos/nacos-server:v2.3.2
-```
+### 为什么删掉了 Nacos（原来接过，后来移除）
 
-三个端口都要映射：**9848 / 9849 是 Nacos 2.x 客户端走的 gRPC 端口**，
-只开 8848 的话，客户端连上后会被重定向到 9848 然后超时。
-
-实测结果：
+早期版本确实引了 Nacos，两个服务也都能注册上去。后来查了一遍代码，
+发现**全项目没有任何一行用它**：
 
 ```
-oj-web             192.168.56.1:8199  健康
-oj-judge-service   192.168.56.1:8122  健康
+@FeignClient / @EnableFeignClients / @LoadBalanced / DiscoveryClient
+RestTemplate / WebClient          →  全项目 0 引用
 ```
 
-#### 三个要注意的点
+两个服务之间只通过 RabbitMQ 收发消息，`oj-judge-service` 连一个
+`@RestController` 都没有 —— `oj-web` 从来没有"调用"过它。
 
-**1. 只引 discovery，不引 config**
+也就是说注册中心唯一的作用是"在控制台里显示成在线"，零功能收益、
+纯运维负担（启动还要多拉一个中间件、多配三个端口）。
 
-`nacos-config` 一旦出现在 classpath 里就要求配置 `spring.config.import=nacos:...`，
-且 Nacos 里必须真有那个配置文件，否则应用起不来。
-我们目前要的是"服务能被发现"，不是"配置集中管理"，所以只引 discovery。
+原文档里那段"注册中心不是单点故障 / 是为将来加网关准备的"其实已经
+说明了问题：**它是为假设中的未来准备的，不是当前架构的一部分。**
 
-**2. 判题服务必须带 Web 容器**
+#### 删掉之后扩容依然成立
 
-哪怕它不提供任何业务接口。因为 Nacos 注册要知道 `ip:port`，
-它靠 `WebServerInitializedEvent` 拿端口；纯 `spring-boot-starter`（非 Web）
-会直接 `ClassNotFoundException` 起不来。现实中微服务也都要 Web 容器——
-就算没业务接口，也得有 `/actuator/health` 给注册中心心跳、给运维探活。
+这一点值得单独说，因为它反直觉：
 
-**3. 注册中心不是单点故障**
+> **水平扩容靠的是队列，不是服务发现。**
 
-实测：Nacos 不可达时，两个服务照常启动并响应请求，
-只是注册不上。业务不依赖注册中心才能跑。
+`RabbitMQ` 天然把同一个队列上的消息分给所有消费者。多起一个
+`oj-judge-service` 进程，它自动成为消费者、自动开始分担任务 ——
+不需要任何人告诉它"有哪些实例"、也不需要发现"别的实例在哪"。
+实测 2 实例时任务分布精确 50/50（见上一节）。
 
-> 注意这两个服务之间**通过消息队列通信，并不互相调用**，
-> 所以注册中心对它们不是必需的，它是为将来加网关、加别的服务准备的。
-> 被问到"为什么还要 Nacos"时，这么答比"大家都用"实在。
+服务发现只在一种场景下才需要：**一个服务要主动调用另一个服务，
+且对方的地址会变**。本项目不存在这种调用。
 
-#### 地址怎么配
+#### 什么时候该重新引进
 
-WSL2 会把容器端口转发到 Windows 的 localhost 上，
-所以配 `localhost:8848` 就能连上（拿 WSL 那个 `192.168.x.x` 反而连不通）。
-换环境时启动加 `--spring.cloud.nacos.discovery.server-addr=host:8848` 覆盖。
+不是"永远不需要"，而是"现在不需要"。触发条件很具体：
 
-> ⚠️ 如果你在 WorkBuddy 之类的集成终端里跑，注意环境可能注入了
-> `SERVER__PORT` / `SERVER__HOST`，Spring Boot 会当成 `server.port` 用，
-> 优先级高于 yml，会把端口顶掉。遇到端口莫名其妙不对时先查这个。
+- 要加 **API 网关**做统一入口 → 网关需要知道后端实例，这时才需要发现
+- 要把用户/题目/帖子也拆成独立服务 → 服务间出现远程调用
+- 判题要分语言/优先级的多个队列 → 需要一个地方下发路由配置
+
+在那之前，`Spring Cloud` 整套 BOM 都不该出现在 `dependencyManagement` 里。
 
 ---
 
@@ -365,23 +361,30 @@ Micrometer Tracing（+ Zipkin/Jaeger）是标准答案，但它带来 span 树�
 
 | 坑 | 表现 | 解法 |
 |---|---|---|
-| 本地仓库 Spring Cloud 版本不兼容 | 只有 2023.0.3，配不上 Boot 4.1 | 联网下 2025.1.3 |
-| Nacos config 依赖 | 应用起不来 | 暂时注释掉依赖 |
 | JDK 序列化被白名单拦 | `SecurityException`，消息无限重试（日志 400 万行） | 换 JSON 转换器 |
 | 注入 `ObjectMapper` 失败 | 项目没把它注册成 bean | 自建一个专用于 MQ 的 |
-| 判题服务起不来 | `ClassNotFoundException: WebServerInitializedEvent` | Nacos 注册需要端口，
-必须带 Web 容器 |
 | 端口莫名其妙是 59955 | 环境注入了 `SERVER__PORT` | 显式传 `--server.port` |
 | `RabbitAdmin` 注入失败 | Boot 4 不会自动创建它 | 在 MQ 配置里显式声明 @Bean |
-| 自签 token 报「未登录」 | 用户 id 在库里不存在，
-被认证过滤器查库挡掉 | 测试要用真实存在的 userId |
-| `ContainerCustomizer` 找不到 | 它已从 Spring Boot 挪到
-`org.springframework.amqp.rabbit.config` | 改 import |
-| 日志里 `[oj-web,]` 是空的 | MDC 不跨线程，`@Async` 线程拿不到
-traceId | 线程池加 `TaskDecorator` 传递 MDC |
-| 测试跑的是旧代码 | 改了代码以为没生效 | 多模块后必须跑 `oj-web/target/*.jar`，
-不能再指 `target/classes` |
-| Nacos 地址用 WSL IP 连不通 | 8848 不可达 | WSL2 会转发到 localhost，用 localhost |
+| 自签 token 报「未登录」 | 用户 id 在库里不存在，被认证过滤器查库挡掉 | 测试要用真实存在的 userId |
+| `ContainerCustomizer` 找不到 | 它已从 Spring Boot 挪到 `org.springframework.amqp.rabbit.config` | 改 import |
+| 日志里 `[oj-web,]` 是空的 | MDC 不跨线程，`@Async` 线程拿不到 traceId | 线程池加 `TaskDecorator` 传递 MDC |
+| 测试跑的是旧代码 | 改了代码以为没生效 | 多模块后必须跑 `oj-web/target/*.jar`，不能再指 `target/classes` |
+
+### 容器化部署（docker compose）踩的新坑
+
+这几个是 2026-12 加 compose 时才暴露的，**本地 `java -jar` 完全不会出现**，
+很值得记：
+
+| 坑 | 表现 | 原因与解法 |
+|---|---|---|
+| 容器内没有 docker 命令 | `Cannot run program "docker": No such file or directory`，所有提交判「判题服务异常」 | JRE 镜像不带 CLI。Dockerfile 里加 `WITH_DOCKER_CLI` 构建参数装 `docker.io` |
+| docker.sock 权限拒绝 | `permission denied while trying to connect to the docker API` | socket 属主 `root:docker`(660)，组 gid 因主机而异。compose 里 `user: "0:0"` |
+| 二进制无法执行 | `./cb: Permission denied`，退出码 126，文件明明有 `-rwxr-xr-x` | `/tmp` 是 **tmpfs + noexec**。判题目录改到 `/opt/oj-judge` |
+| 池容器里 `/oj` 是空的 | `chdir to cwd "/oj/.warmup-java" failed: no such file` | 用了**命名卷**，daemon 解析成 `/var/lib/docker/volumes/...`，与容器内路径对不上。必须用宿主机真实路径 |
+| 非 root 写不进判题目录 | `mkdir: permission denied` / 编译产物写不出 | 宿主目录属主 root、755。代码里 `makeDirWritableForContainer` 放开，顶层目录用 `workdir-init` 一次性容器预建 |
+
+> 共同点：**沙箱容器是"容器里的容器"**，它看到的路径是 daemon 视角的宿主机路径，
+> 不是 judge-service 容器内的路径。理解这一点，上面五个坑就都能自己推出来。
 
 ---
 

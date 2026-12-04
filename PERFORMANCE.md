@@ -1,6 +1,6 @@
 # OJ 系统性能测试报告
 
-> 测试日期：2026-10-28 ｜ 报告与压测工具：`.workbuddy/bench/`（bench.py 可复现全部场景）
+> 测试日期：2026-10-28 ｜ 报告与压测工具：`bench/`（bench.py 可复现全部场景）
 
 ## 1. 被测系统
 
@@ -207,9 +207,9 @@ LIKE '%Spreadsheets%' type=ref   key=idx_del_ctime  rows=4266
 
 ### 本轮顺带跑出来的其它数据
 
-- **44 项自动化测试全部通过**（`mvn test`）；
-- **30 项端到端回归全部通过**，其中四种语言（Java/C++/Go/Python）都是真实起容器判题，
-  覆盖 AC / WA / CE / TLE / 危险代码拦截；
+- **60 项自动化测试全部通过**（`mvn test`）；
+- **31 项端到端回归全部通过**，其中四种语言（Java/C++/Go/Python）都是真实起容器判题，
+  覆盖 AC / WA / CE / TLE / 内存超限 / 危险代码拦截；
 - 沙箱加固在真实运行的池容器上验证生效：
   `ReadonlyRootfs=true` `CapDrop=[ALL]` `User=65534:65534` `SecurityOpt=[no-new-privileges]`。
 
@@ -217,7 +217,47 @@ LIKE '%Spreadsheets%' type=ref   key=idx_del_ctime  rows=4266
 > 排查后确认发生在 **e2e 测试的连发注册/登录**（BCrypt 慢哈希）窗口内，
 > 不属于压测路径，也不是本轮改动的回归。压测场景单独重跑均 0 错误。
 
-## 6. 已知局限
+## 6. 判题服务的水平扩容（2026-12-04）
+
+这一节回答一个更根本的问题：**判题拆成独立服务之后，多开实例到底赚多少？**
+
+### 方法
+
+压一段时间测的是"提交 API 能塞多快"，那是写入路径，跟判题算力无关。
+判题是**异步**的，提交 2,512 QPS 而判题只有 ~1 题/秒 —— 差三个数量级。
+要衡量判题算力，必须让队列成为瓶颈，测"这 N 个任务多久判完"。
+
+所以：提交**固定 40 个**判题任务（Java A+B，3 个用例），
+等队列排空、全部出结论，测总耗时。脚本见 `bench/scale_bench.py`。
+
+### 结果
+
+| 配置 | 判题耗时 | 吞吐 | 相对 | P0 |
+|---|---|---|---|---|
+| 1 实例 | 66.0s | **0.606 题/秒** | — | 队列峰值 38 |
+| 2 实例（第 1 轮） | 40.5s | **0.989 题/秒** | ×1.63 | 队列峰值 40 |
+| 2 实例（第 2 轮） | 40.1s | **0.998 题/秒** | ×1.65 | — |
+
+**任务分布精确 50/50**：双实例期间两个实例各判了 40 条
+（按各自日志里 `判题完成` 的条数统计）。
+
+### 怎么读这组数字
+
+- **不是 ×2 是正常的**：宿主机 CPU 共享，两个实例的容器池（各 8 个常驻容器）
+  争抢同一批核心。×1.63 说明瓶颈确实在"能并行起多少个沙箱"。
+- **50/50 比吞吐更重要**：它证明 RabbitMQ 的分发是均匀的，没有出现
+  "一个实例怀里揣着一堆、另一个闲着"。这依赖 `prefetch: 1` 这个配置 ——
+  设大了就会出现任务堆积在单个消费者手里。
+- **扩容不需要注册中心**：多起一个进程就自动成为消费者并开始分担。
+  注册中心解决的是"主动调用别人的地址会变"，本项目没有这种调用。
+
+### 局限
+
+同一台机器上跑 2 个实例，**测不出真实的多机扩容效果**（网络、独立 CPU 都没有）。
+这组数据的价值在于证明"分发均匀 + 吞吐随实例数上升"这两个机制成立，
+而不是给出一个可以外推的绝对数字。
+
+## 7. 已知局限
 
 1. 自压：客户端与服务共享 CPU，绝对吞吐偏保守（本机带宽/回环不构成瓶颈）；
 2. 判题执行环节依赖 Docker 沙箱，测试机 Docker 未运行，该环节为其超时退化路径（0.8 题/秒），**不代表沙箱正常时的判题吞吐**；
@@ -231,12 +271,17 @@ LIKE '%Spreadsheets%' type=ref   key=idx_del_ctime  rows=4266
    或把 BCrypt 校验挪出事务/加独立限流。本轮未改，记录在此。
 9. **队列深度有最多一个采样周期的滞后**（默认 3 秒）。本轮用本地增量弥补，
    但极端突刺下保护仍可能晚几秒介入。
+10. **扩容实验在同一台机器上做**：2 个实例共享 CPU 和磁盘，测不出真实多机效果。
+    容器池按实例独立（2 实例 = 16 个常驻容器），内存也要按实例数翻倍。
+11. **判题吞吐约 1 题/秒（Java）**，其中相当一部分是 JVM 启动开销。
+    这是"每题一个独立进程"的必然代价，换来的是判题之间互不影响。
 
-## 7. 复现方式
+## 8. 复现方式
 
 ```bash
-# 前置：MySQL/Redis/RabbitMQ/Nacos 就绪，oj-web(8121) 与 oj-judge-service(8122) 已启动
-cd .workbuddy/bench
+# 前置：MySQL/Redis/RabbitMQ 就绪，oj-web(8121) 与 oj-judge-service(8122) 已启动
+# 或者直接 docker compose up -d --build
+cd bench
 # 场景 A：列表首屏
 python bench.py --name A --method POST --path "/api/question/list/page/vo" \
   --body '{"current":1,"pageSize":15}' --threads 64 --duration 30 --warmup 8
@@ -246,13 +291,18 @@ python bench.py --name C --method GET --path "/api/question/get/vo?id=" --random
 # 场景 F：异步提交（需先造 token 文件，每行一个 Bearer token）
 python bench.py --name F --method POST --path "/api/question/question_submit/do" \
   --body-file submit_body.json --tokens tokens.txt --threads 64 --duration 30
+
+# 扩容实验：先只起 1 个判题实例
+python scale_bench.py --tasks 40 --label "1-instance"
+# 再起第 2 个（记得关 recovery），重跑
+python scale_bench.py --tasks 40 --label "2-instance"
 ```
 
 ### 自动化测试与端到端回归
 
 ```bash
 export JAVA_HOME=/path/to/jdk-21
-mvn test                                      # 44 项单元/集成测试
-python oj-web/src/test/resources/e2e_test.py  # 30 项端到端（需服务已启动）
+mvn test                                      # 60 项单元/集成测试
+python oj-web/src/test/resources/e2e_test.py  # 31 项端到端（需服务已启动）
 ```
 

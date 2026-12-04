@@ -32,13 +32,15 @@
         </dependency>
 
         <!--
-            这里必须带 Web 容器，哪怕这个服务<b>不提供任何业务接口</b>。
+            这里保留 Web 容器，虽然这个服务<b>不提供任何业务接口</b>。
 
-            两个原因：
-            1. Nacos 注册要知道"ip:port"，它靠 WebServerInitializedEvent 拿到端口。
-               纯 spring-boot-starter（非 Web）会直接 ClassNotFoundException 起不来。
-            2. 现实中微服务也都要有 Web 容器 —— 就算没有业务接口，
-               也得有 /actuator/health 给注册中心做心跳、给运维探活。
+            现在只需要一个理由：运维探活。
+            以前还有一个"给 Nacos 注册用"的理由 —— 移除注册中心后不再需要，
+            但留着端口仍然有价值（多实例部署时能一眼看出起了几个，
+            /actuator/health 也是部署时最常见的健康检查入口）。
+
+            如果连这个都不需要，可以换成纯 spring-boot-starter，
+            启动能再省一两百毫秒 —— 但那属于过早优化，这里保持现状。
         -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -61,12 +63,6 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-amqp</artifactId>
-        </dependency>
-
-        <!-- Nacos 注册中心。只引 discovery，原因见 oj-web/pom.xml 里的说明 -->
-        <dependency>
-            <groupId>com.alibaba.cloud</groupId>
-            <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
 
         <!-- 测试。判题服务的核心逻辑（run.sh 生成、安全参数、输出比对、状态判定）

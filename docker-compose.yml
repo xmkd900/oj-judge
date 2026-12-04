@@ -1,0 +1,242 @@
+# =============================================================================
+# oj-judge 一键启动
+#
+# 用法：
+#   docker compose up -d --build
+#
+# 起来之后：
+#   接口       http://localhost:8121
+#   RabbitMQ   http://localhost:15672 （guest / guest）
+#   MinIO      http://localhost:9001  （minioadmin / minioadmin）
+#
+# 第一次启动会自动建库、建表、建索引（见 db-init 服务）。
+#
+# 需要 4 个判题镜像，提前拉好（判题时会用到）：
+#   docker pull eclipse-temurin:21-jdk gcc:13 golang:1.22-alpine python:3.12-slim
+#
+# -----------------------------------------------------------------------------
+# 判题服务怎么调 Docker（本项目唯一需要特别处理的地方）
+# -----------------------------------------------------------------------------
+# judge-service 判题时要执行 `docker run` 起沙箱容器。它自己跑在容器里，
+# 所以必须把宿主机的 Docker socket 挂进去（业界叫 docker-outside-of-docker），
+# 并且镜像里要装 Docker **CLI**（见 Dockerfile 的 WITH_DOCKER_CLI）。
+#
+# ⚠️ 由此产生一个必须理解的点：沙箱容器实际跑在 **daemon 所在的宿主机**上。
+#    它 `-v` 挂载的路径是「宿主视角」的路径，不是 judge-service 容器内的路径。
+#
+#    所以判题目录必须满足：容器内外**路径完全相同**，且该路径在宿主机上真实存在。
+#    下面用的是 /opt/oj-judge（两侧都写这个绝对路径）。
+#
+#    三个踩过的坑，都写在这里免得下次再踩：
+#      1. 用 /tmp → 容器里 /tmp 是 tmpfs 且带 noexec，C++/Go 编译出的二进制
+#         无法执行，报 `./cb: Permission denied`（退出码 126）。
+#      2. 用命名卷 → judge-service 里看到的是卷名，daemon 解析成
+#         /var/lib/docker/volumes/... ，与容器内路径对不上，
+#         池容器里 /oj 是空的，报 `chdir to cwd "/oj/.warmup-java" failed`。
+#      3. 宿主机目录属主是 root、权限 755 时，容器内 nobody 用户写不进去。
+#         代码里已做放开（makeDirWritableForContainer），但 /opt/oj-judge
+#         这个顶层目录需要先存在且可写，见下方 README 的初始化命令。
+#
+# ⚠️ 挂 docker.sock 等于把宿主机 Docker 的控制权交出去。本地开发可以接受，
+#    生产环境应换成独立判题节点，或用远程 Docker / Kubernetes Pod。
+# =============================================================================
+
+services:
+
+  # ------------------------------------------------------------------ 中间件
+  mysql:
+    image: mysql:8.0
+    container_name: oj-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456"
+      MYSQL_DATABASE: oj
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "3306:3306"
+    volumes:
+      - oj-mysql-data:/var/lib/mysql
+    healthcheck:
+      # 用 mysqladmin ping 而不是 tcp 探测：只有真正能接命令时才通过
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  redis:
+    image: redis:8-alpine
+    container_name: oj-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: oj-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  minio:
+    image: minio/minio
+    container_name: oj-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - oj-minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+
+  # ------------------------------------------------------------------ 建库
+  # 一次性的初始化容器：等 MySQL 就绪后跑 sql/ 下的脚本，然后退出。
+  # 脚本都是幂等的（CREATE TABLE IF NOT EXISTS / INSERT IGNORE），
+  # 重复执行不会丢数据。
+  db-init:
+    image: mysql:8.0
+    container_name: oj-db-init
+    depends_on:
+      mysql:
+        condition: service_healthy
+    volumes:
+      - ./sql:/sql:ro
+    entrypoint: >
+      bash -c "
+      mysql -hmysql -uroot -p123456 -e 'CREATE DATABASE IF NOT EXISTS oj DEFAULT CHARSET utf8mb4 COLLATE utf8mb4_unicode_ci' &&
+      mysql -hmysql -uroot -p123456 oj < /sql/oj_schema.sql &&
+      mysql -hmysql -uroot -p123456 oj < /sql/oj_index.sql &&
+      mysql -hmysql -uroot -p123456 oj < /sql/oj_accepted_migration.sql &&
+      echo '数据库初始化完成'
+      "
+    restart: "no"
+
+  # ------------------------------------------------------------------ 主服务
+  oj-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: oj-web
+        # 主服务不执行 docker 命令，不装 CLI（镜像小几十 MB）
+        WITH_DOCKER_CLI: "false"
+    container_name: oj-web
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/oj?useUnicode=true&characterEncoding=utf-8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: "123456"
+      REDIS_HOST: redis
+      RABBIT_HOST: rabbitmq
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      # 启动时把「卡住」的判题记录标记成异常。单实例部署开着是安全的；
+      # ⚠️ oj-web 起多个实例时必须设成 false，否则会抢着标别人的记录。
+      JUDGE_RECOVERY_ENABLED: "true"
+      # 容器里 CORS 白名单与本地开发不同（前端若也跑在容器里要相应调整）
+      CORS_ALLOWED_ORIGINS: http://localhost:8080,http://localhost:8121
+    ports:
+      - "8121:8121"
+
+  # ------------------------------------------------------------------ 准备工作目录
+  # 判题目录必须先在**宿主机**上存在，judge-service 才能把它 bind 进去。
+  # 这一层用 alpine 在宿主机的 /opt 下建目录并放开权限，然后退出。
+  #
+  # 为什么必须放开到 777：目录属主是 root，而沙箱容器以 nobody 运行。
+  # 代码里虽然也会尝试放开（makeDirWritableForContainer），但那个目录本身
+  # 得先存在 —— 先有鸡还是先有蛋，所以用这个一次性容器解决。
+  workdir-init:
+    image: alpine
+    container_name: oj-workdir-init
+    # 直接操作宿主机的 /opt（不是容器内的临时层）
+    volumes:
+      - /opt:/hostopt
+    command: >
+      sh -c "mkdir -p /hostopt/oj-judge &&
+             chmod 777 /hostopt/oj-judge &&
+             echo '判题目录已就绪: /opt/oj-judge'"
+    restart: "no"
+
+  # ------------------------------------------------------------------ 判题服务
+  oj-judge-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: oj-judge-service
+        # 判题服务要执行 `docker run` 起沙箱容器，镜像里必须带 Docker CLI
+        WITH_DOCKER_CLI: "true"
+    container_name: oj-judge-service
+    # ⚠️ 以 root 运行。
+    # 原因：这个服务要调 /var/run/docker.sock 起沙箱容器，而 socket 属主是
+    # root:docker（660）。docker 组的 gid 在不同主机上不一样，没法在镜像里写死。
+    #
+    # 这不影响安全性：用户代码的隔离发生在**沙箱容器**里（--user nobody、
+    # 只读根文件系统、无网络、无 capability），与 judge-service 进程身份无关。
+    # 生产环境应把判题放到独立节点，而不是和主服务共用一台机器的 Docker。
+    user: "0:0"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      workdir-init:
+        condition: service_completed_successfully
+    environment:
+      RABBIT_HOST: rabbitmq
+      # 判题目录：不能用 /tmp（容器里是 tmpfs + noexec，而判题必须执行
+      # C++/Go 编译出来的二进制，实测报 `./cb: Permission denied` 退出码 126）。
+      JUDGE_WORK_DIR: /opt/oj-judge
+      # 容器池按语言常驻：4 语言 × 2 = 8 个容器，约 300~600MB。
+      # 内存紧张就调小，或设 JUDGE_POOL_ENABLED=false 退回一次性容器。
+      JUDGE_POOL_SIZE: "2"
+      JUDGE_POOL_PREWARM: "true"
+    ports:
+      - "8122:8122"
+    volumes:
+      # ① Docker socket：让容器内的 judge-service 能执行 docker run
+      - /var/run/docker.sock:/var/run/docker.sock
+      # ② 判题目录：必须用 **宿主机(daemon 所在 VM) 的真实路径**。
+      #
+      # 为什么不能用命名卷：沙箱容器是 judge-service 用 `docker run` 起出来的，
+      # 它请求的是 daemon 视角的路径。命名卷在容器里是"卷名"，daemon 解析到的
+      # 却是 /var/lib/docker/volumes/<name>/_data —— 两者对不上，
+      # 表现为池容器里 /oj 是空的，报 `chdir to cwd "/oj/.warmup-java" failed`。
+      #
+      # 用 /opt/oj-judge（宿主路径）而不是 /tmp：/tmp 是 tmpfs + noexec。
+      # 路径两侧保持一致，daemon 才能把同一个目录挂进沙箱容器。
+      - /opt/oj-judge:/opt/oj-judge
+
+volumes:
+  oj-mysql-data:
+  oj-minio-data:

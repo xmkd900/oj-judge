@@ -287,6 +287,10 @@ public class DockerCodeSandbox implements CodeSandbox {
                     buildRunScript(inputs.size(), perCaseMs(request.getTimeLimit()), language.getRunCommand()),
                     StandardCharsets.UTF_8);
             makeWorldWritable(judgeDir);
+            // 工具链缓存是长期复用的挂载目录，宿主机建出来时是 root:755，
+            // 容器内的 nobody 写不进去（Go 会报 build cache 初始化失败）。
+            // 每次判题都修正一遍，代价可以忽略，换来的是"换台机器也能跑"。
+            makeCacheWritable(resolveCacheDir());
 
             String memory = memoryLimit(request.getMemoryLimit());
             long memoryBytes = memoryLimitBytes(request.getMemoryLimit());
@@ -732,9 +736,27 @@ public class DockerCodeSandbox implements CodeSandbox {
 
     /**
      * 建一个本次判题专用的子目录（在判题根目录下）。
+     *
+     * <p>⚠️ 这里除了建子目录，还必须<b>把根目录本身</b>放开写权限。
+     *
+     * <p>根目录（{@code /oj}，即宿主机侧的判题根）是宿主机进程建的，
+     * 属主通常是 root、权限 755。容器内是 {@code nobody}，于是：
+     * <ul>
+     *   <li>宿主机侧建好子目录没问题（宿主机进程有权限）</li>
+     *   <li>但容器内写<b>根目录下</b>的东西就失败 —— C++ 的
+     *       {@code g++ -o main} 若落在根目录、或需要在根下建缓存，会报
+     *       {@code run.sh: ./main: Permission denied}</li>
+     * </ul>
+     *
+     * <p>这个错误会被报成「运行错误」，看起来像用户的程序有问题 ——
+     * 实测在容器化部署时才暴露，本地 docker run 反而是好的（因为本地宿主机
+     * 与容器共享同一套属主关系）。
      */
     private Path createJudgeDir(String dirName) throws IOException {
-        return Files.createDirectories(resolveRoot().resolve(dirName));
+        Path root = resolveRoot();
+        // 根目录对容器内非 root 用户可写/可进入，它只包含判题的临时文件与缓存
+        makeDirWritableForContainer(root);
+        return Files.createDirectories(root.resolve(dirName));
     }
 
     /**
@@ -777,18 +799,77 @@ public class DockerCodeSandbox implements CodeSandbox {
     }
 
     /**
+     * 让工具链缓存目录对容器内的非 root 用户可写。
+     *
+     * <h3>为什么这个目录也必须处理</h3>
+     * <p>它是从宿主机挂进去的（{@code /ojcache}），由<b>宿主机侧</b>创建，
+     * 通常是 root 拥有、755。容器以 {@code nobody} 运行时：
+     * <pre>
+     *   Go:     failed to initialize build cache at /ojcache/go-build:
+     *           mkdir /ojcache/go-build: permission denied
+     *   C++:    （若把中间产物指向 /tmp 之外，同样会失败）
+     * </pre>
+     * 而且这个错误发生在**编译阶段**，会被报成「编译错误」——
+     * 用户会以为是自己的代码有问题。
+     *
+     * <p>它与判题目录不同：判题目录每次judge都新建，这个缓存目录是长期复用的，
+     * 所以除了放开权限，还要把里面<b>已有的子目录</b>一并放开（Go 会建很多两级哈希目录）。
+     */
+    private void makeCacheWritable(Path cacheDir) {
+        if (cacheDir == null) {
+            return;
+        }
+        setPermissionsQuietly(cacheDir, "rwxrwxrwx");
+        // 递归放开已有内容：Go 的 build cache 是一棵很深的哈希目录树
+        try (Stream<Path> walk = Files.walk(cacheDir, 3)) {
+            walk.forEach(p -> setPermissionsQuietly(p,
+                    Files.isDirectory(p) ? "rwxrwxrwx" : "rw-rw-rw-"));
+        } catch (Exception e) {
+            log.warn("放开工具链缓存权限失败（Go/C++ 编译可能受影响）：{}", cacheDir, e);
+        }
+    }
+
+    /**
      * 尽力设置 POSIX 权限，失败只记 debug。
      *
      * <p>Windows 上这一步通常是空操作（会被忽略），但 Docker Desktop 的文件共享层
      * 会把挂载点统一映射成可写，所以两边行为都能跑通。
      */
     private void setPermissionsQuietly(Path path, String perms) {
+        makeWritableByContainer(path, perms);
+    }
+
+    /**
+     * 让某个目录可以被<b>容器内的非 root 用户</b>读写。
+     *
+     * <p>包级可见：{@link ContainerPool} 建池容器时也要用它（池容器挂的是同一个根目录）。
+     * 两条创建路径必须保持同一口径，否则会出现"池容器能用、一次性容器不能用"
+     * 这种极难排查的不一致。
+     *
+     * @param path  目录
+     * @param perms POSIX 权限串，如 {@code rwxrwxrwx}
+     */
+    static void makeWritableByContainer(Path path, String perms) {
         try {
             Files.setPosixFilePermissions(path,
                     java.nio.file.attribute.PosixFilePermissions.fromString(perms));
         } catch (UnsupportedOperationException | IOException e) {
             log.debug("设置权限位被忽略（正常，Windows 上如此）：{}", path);
         }
+    }
+
+    /**
+     * 把目录放开到容器内非 root 用户可读写（目录 rwxrwxrwx）。
+     *
+     * <p>为什么"所有人可写"可以接受：这些目录里只有用户自己的源码、本次用例、
+     * 输出文件以及工具链缓存，判完就删或只是缓存。真正的隔离边界是容器
+     * （只读根 + 无网络 + 无 capability），不是这几个目录的权限位。
+     */
+    static void makeDirWritableForContainer(Path path) {
+        if (path == null) {
+            return;
+        }
+        makeWritableByContainer(path, "rwxrwxrwx");
     }
 
     /**
