@@ -278,6 +278,26 @@ def main():
             msg = (verdict or {}).get("judgeInfo", {}).get("message")
             check("死循环 → 超时", msg == "超时", "got=%s" % msg)
 
+        # 真 OOM：必须和超时区分开。
+        # 曾经用"耗时是否接近时限"作为判据，会把某些死循环误报成内存超限；
+        # 现在按内存峰值判定（真 OOM 会冲到容器上限附近，死循环只有几 MB）。
+        r = call("POST", "/api/question/question_submit/do", {
+            "questionId": question_id,
+            "language": "python",
+            "code": "a = []\nwhile True: a.append('x' * 10_000_000)\n",
+        }, token=token)
+        if r.get("code") == 0:
+            sid = r["data"]
+            verdict = None
+            for _ in range(200):
+                time.sleep(0.5)
+                rr = call("GET", "/api/question/question_submit/get?id=%d" % sid, token=token)
+                if rr.get("code") == 0 and rr["data"].get("status") in (2, 3):
+                    verdict = rr["data"]
+                    break
+            msg = (verdict or {}).get("judgeInfo", {}).get("message")
+            check("持续分配内存 → 内存超限（不与超时混淆）", msg == "内存超限", "got=%s" % msg)
+
         # 危险代码
         r = call("POST", "/api/question/question_submit/do", {
             "questionId": question_id,

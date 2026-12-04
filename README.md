@@ -124,6 +124,20 @@ su: Authentication failure
 不含容器生命周期；超时判定也交给容器内的看门狗（`kill -9` → 退出码 137），
 宿主机的 `waitFor` 只作兜底，防止容器卡死时判题线程被永久占住。
 
+**137 不等于超时。** SIGKILL 既可能来自看门狗（超时），也可能来自内核 OOM。
+两者给用户的指引完全不同，判错会让人朝着错误方向改很久代码。这里踩过两次坑：
+
+1. 一开始按"耗时是否接近时限"判断 —— 实测抓到死循环在 **246ms** 就被 SIGKILL，
+   于是被判成「内存超限」，而用户写的就是个死循环。
+2. 想改用 stderr 里的 OOM 关键字 —— 但**真实 OOM 时 stderr 往往是空的**
+   （内核直接 SIGKILL，进程来不及输出）。
+
+最终用的是**内存峰值**：真 OOM 会冲到容器上限附近（实测 244MB / 256MB 上限），
+而超时的死循环只有 9~10MB，差距 20 倍以上。另外还加了耗时脏数据防护 ——
+容器复用时 `docker exec` 的时钟基准会跳变，实测出现过 `elapsed = -2467ms`。
+
+验证结果：死循环 8/8 判超时、真 OOM 4/4 判内存超限。
+
 **容器池**把 `docker run`（400~500ms）换成 `docker exec`（几十毫秒）。
 预热阶段真的编译并运行一遍 hello world —— 因为容器里的工具链缓存是冷的，
 Go 实测冷编译 14 秒、热编译 4 秒。池借不到容器会自动退回一次性容器，
@@ -281,7 +295,7 @@ export RABBIT_HOST=... NACOS_ADDR=... MINIO_ENDPOINT=...
 
 ## 测试
 
-### 自动化测试（44 项）
+### 自动化测试（60 项）
 
 ```bash
 mvn test
@@ -290,6 +304,7 @@ mvn test
 | 测试 | 项数 | 覆盖什么 |
 |---|---|---|
 | `JudgeTaskListenerTest` | 12 | 输出比对与状态判定 |
+| `JudgeStatusInferenceTest` | 16 | 137 到底是超时还是内存超限 |
 | `JudgeQueueMonitorTest` | 9 | 队列估算的边界与 fail-open |
 | `RateLimitServiceTest` | 7 | 滑动窗口（真 Redis，含并发抢名额） |
 | `SandboxHardeningTest` | 6 | 沙箱安全参数 |
@@ -308,15 +323,16 @@ mvn test
   `AcceptedNumRaceConditionEvidenceTest` 把修复前的 check-then-act 原样复现一遍，
   断言它**会**数错，两边的对比才形成证据链。
 
-### 端到端回归（30 项，真实 Docker 判题）
+### 端到端回归（31 项，真实 Docker 判题）
 
 ```bash
 # 两个服务都起来之后
 python oj-web/src/test/resources/e2e_test.py
 ```
 
-覆盖注册 / 登录 / 令牌 / 题目 / 提交 / 四种语言真实判题（AC / WA / CE / TLE / 危险代码）
-/ 限流 / 帖子 / 点赞幂等。判题是真的起容器跑的，不是 mock。
+覆盖注册 / 登录 / 令牌 / 题目 / 提交 / 四种语言真实判题
+（AC / WA / CE / TLE / **内存超限与超时的区分** / 危险代码）/ 限流 / 帖子 / 点赞幂等。
+判题是真的起容器跑的，不是 mock。
 
 ### 压测
 

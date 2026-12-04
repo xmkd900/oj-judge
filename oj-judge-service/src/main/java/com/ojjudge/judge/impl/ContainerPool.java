@@ -358,15 +358,33 @@ public class ContainerPool implements DisposableBean {
 
     /**
      * 给每个语言建满池容器，并逐个跑一遍 hello world 把工具链缓存填热。
+     *
+     * <p><b>「借不到」不等于「创建失败」</b>，这个区别很重要：
+     * {@link #borrow} 在池已满时也会返回 {@code null}。把这种情况也打成
+     * 「容器创建失败」会让日志指向错误的方向（去查 Docker、查镜像），
+     * 而真实原因只是"这一轮不需要再建了"。
+     *
+     * <p>所以这里用 {@code createdCount} 判断实际建了几个：
+     * 只要建出来过至少一个就算预热成功，只是没建满而已。
      */
     private void prewarmAll() {
         log.info("开始预热判题容器池：每语言 {} 个", size);
         for (LanguageEnum language : LanguageEnum.values()) {
-            for (int i = 0; i < Math.max(1, size); i++) {
+            int target = Math.max(1, size);
+            for (int i = 0; i < target; i++) {
                 PooledContainer container = borrow(language);
                 if (container == null) {
-                    // 容器建不出来（Docker 没起 / 镜像没拉），后面也不用再试了
-                    log.warn("预热中断：{} 的容器创建失败，首次判题会慢一些", language.getValue());
+                    int built = createdCount.getOrDefault(keyOf(language), new AtomicInteger()).get();
+                    if (built == 0) {
+                        // 一个都没建出来：这才是真的建不出来（Docker 没起 / 镜像没拉）
+                        log.warn("预热失败：{} 一个容器都没建起来，请检查 Docker 与镜像 {}",
+                                language.getValue(), language.getImage());
+                    } else {
+                        // 建出来了但借不到（池满 / 容器状态未就绪）——
+                        // 已经够用，不必再建，也不算错误
+                        log.debug("{} 已建 {} 个容器，本轮不再继续（目标 {}）",
+                                language.getValue(), built, target);
+                    }
                     break;
                 }
                 warmUp(language, container.name());

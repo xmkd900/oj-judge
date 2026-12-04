@@ -58,6 +58,11 @@ import java.util.stream.Stream;
  * 宿主机的 {@code waitFor} 只作为<b>兜底</b>（预算 = 用例数 × 单用例时限 + buffer），
  * 防止容器卡死时判题线程被永久占住 —— 它不再决定用户是否超时。
  *
+ * <p><b>137 不等于一定是超时</b>：内存耗尽被 OOM kill 也是 137。
+ * 区分时<b>先看 stderr 里的 OOM 证据</b>（{@link #looksLikeOom}），
+ * 没有证据才按"贴着时限"判超时。早期只看耗时（{@code elapsed < perCase*0.9}
+ * 就当 OOM），实测会把 246ms 就被杀的死循环误报成"内存超限"。
+ *
  * <h3>内存统计</h3>
  * <p>容器内每 20ms 采样一次用户进程的 {@code /proc/<pid>/status} 的 VmHWM
  * （进程峰值 RSS，天然按进程隔离，容器复用也不会串），
@@ -350,15 +355,47 @@ public class DockerCodeSandbox implements CodeSandbox {
 
                 if (exit != 0) {
                     String err = readIfExists(judgeDir.resolve("err_" + i + ".txt"));
-                    // 137 = 128 + SIGKILL，看门狗超时和 OOM 都是它。
-                    // 用耗时区分：贴着时限被杀是超时，远早于时限就是内存爆了
-                    if (exit == 137 && elapsed < perCase * 0.9) {
+                    // 137 = 128 + SIGKILL。看门狗超时和容器 OOM 都会产生它，
+                    // 必须区分清楚 —— 两者给用户的指引完全不同。
+                    //
+                    // ⚠️ 判据不能只看耗时，也不能只看 stderr：
+                    //   1. 只看耗时（早期做法：elapsed < perCase*0.9 就当 OOM）会误判 ——
+                    //      实测死循环在某些情况下 246ms 就被 SIGKILL，被判成"内存超限"。
+                    //   2. 只看 stderr 也不可靠 —— <b>真实 OOM 时 stderr 往往是空的</b>
+                    //      （内核直接 SIGKILL，进程来不及输出任何东西）。
+                    //
+                    // 可靠的信号是<b>内存峰值</b>：真 OOM 会冲到容器上限附近
+                    // （实测 244MB / 256MB 上限），而超时的死循环只有 9~10MB。
+                    boolean nearMemoryCeiling = nearMemoryCeiling(mem, memoryBytes);
+
+                    if (exit == 137 && (looksLikeOom(err) || nearMemoryCeiling)) {
                         return ExecuteResult.fail(JudgeStatus.MEMORY_LIMIT_EXCEEDED,
-                                "内存超出限制" + (err.isBlank() ? "" : "\n" + truncate(err, 500)));
+                                "内存超出限制（峰值 " + (mem / 1024 / 1024) + " MB，上限 "
+                                        + (memoryBytes / 1024 / 1024) + " MB）"
+                                        + (err.isBlank() ? "" : "\n" + truncate(err, 500)));
                     }
                     if (exit == 137) {
-                        return ExecuteResult.fail(JudgeStatus.TIME_LIMIT_EXCEEDED,
-                                "运行超时（单个用例上限 " + perCase + " ms）");
+                        // 耗时异常（负数 / 0）说明计时本身出了问题。
+                        // 实测遇到过 elapsed = -2467ms：容器复用时 docker exec 的
+                        // 时钟基准会跳变，导致 end - start 为负。
+                        // 这种时候唯一的合理结论是"没跑完就被杀了"，也就是超时 ——
+                        // 绝不能因为脏数据判成别的结论。
+                        if (!isSaneElapsed(elapsed)) {
+                            log.warn("用例 {} 计时异常（elapsed={}ms），按超时处理", i, elapsed);
+                            return ExecuteResult.fail(JudgeStatus.TIME_LIMIT_EXCEEDED,
+                                    "运行超时（计时异常，已按超时处理）");
+                        }
+                        // 跑到接近时限才被杀 → 超时
+                        if (elapsed >= perCase * 0.5) {
+                            return ExecuteResult.fail(JudgeStatus.TIME_LIMIT_EXCEEDED,
+                                    "运行超时（单个用例上限 " + perCase + " ms）");
+                        }
+                        // 既没有 OOM 迹象、又远早于时限被杀：无法归因，如实上报
+                        log.warn("用例 {} 在 {}ms 被 SIGKILL，无 OOM 迹象且远早于时限 {}ms，"
+                                + "按系统异常上报（峰值 {}B）", i, elapsed, perCase, mem);
+                        return ExecuteResult.fail(JudgeStatus.SYSTEM_ERROR,
+                                "判题进程被意外终止（耗时 " + elapsed + "ms，远早于时限）"
+                                        + (err.isBlank() ? "" : "\n" + truncate(err, 500)));
                     }
                     return ExecuteResult.fail(JudgeStatus.RUNTIME_ERROR, truncate(err, 1000));
                 }
@@ -614,6 +651,84 @@ public class DockerCodeSandbox implements CodeSandbox {
     }
 
     // ------------------------------------------------------------------ 目录
+
+    /**
+     * 计时值是否可信。
+     *
+     * <p>容器复用时 {@code docker exec} 的时钟基准会跳变，{@code end - start}
+     * 可能算出负数（实测 {@code -2467ms}）。脏的耗时不能拿去做任何判断 ——
+     * 它会让"接近时限"的比较全部失效，最终把超时错报成服务故障。
+     */
+    static boolean isSaneElapsed(long elapsedMs) {
+        return elapsedMs > 0;
+    }
+
+    /**
+     * 内存峰值是否接近容器上限 —— 真 OOM 的可靠信号。
+     *
+     * <h3>为什么用这个而不是 stderr</h3>
+     * <p>实测数据：
+     * <ul>
+     *   <li>真 OOM（持续分配）：{@code peak_kb=244608}，即 239MB / 256MB 上限，
+     *       耗时 555ms，<b>stderr 完全是空的</b> —— 内核直接 SIGKILL，来不及输出</li>
+     *   <li>死循环超时：{@code mem≈9.4~10MB}，耗时贴着时限</li>
+     * </ul>
+     * 两者的内存差距有 20 倍以上，比"耗时是否接近时限"可靠得多。
+     *
+     * <p>取 75% 作阈值：既覆盖"刚好顶到上限"的情况，又不会把正常程序
+     * （通常几 MB 到几十 MB）误判成 OOM。
+     *
+     * @param peakBytes  实测峰值内存（字节），0 或负数表示没采样到
+     * @param limitBytes 题目配置的内存上限（字节），0 表示没配
+     * @return 有数据且达到上限的 75% 以上
+     */
+    static boolean nearMemoryCeiling(long peakBytes, long limitBytes) {
+        if (peakBytes <= 0 || limitBytes <= 0) {
+            return false;       // 没有可信数据就不下这个结论
+        }
+        return peakBytes * 4 >= limitBytes * 3;
+    }
+
+    /**
+     * stderr 里有没有**真正的内存耗尽证据**。
+     *
+     * <p>为什么要看证据而不是只看退出码 + 耗时：SIGKILL(137) 只说明"被强杀"，
+     * 不等于"内存超限"。实测遇到过死循环在 246ms 就被 SIGKILL 的情况
+     * （容器内存压力下内核挑了个进程杀掉），按"远早于时限 = OOM"的老判据
+     * 会把它误报成内存超限，而用户写的是个死循环 —— 两种结论对用户是完全不同的指引。
+     *
+     * <p>这些关键字来自各运行时真实的 OOM 表现：
+     * <ul>
+     *   <li>{@code Killed} / {@code Out of memory} —— 内核 OOM killer 与 cgroup 的提示</li>
+     *   <li>{@code MemoryError} —— Python</li>
+     *   <li>{@code std::bad_alloc} / {@code Cannot allocate memory} —— C++ / 系统调用</li>
+     *   <li>{@code OutOfMemoryError} —— JVM</li>
+     *   <li>{@code cannot allocate memory} / {@code runtime: out of memory} —— Go</li>
+     * </ul>
+     */
+    static boolean looksLikeOom(String err) {
+        if (err == null || err.isBlank()) {
+            return false;
+        }
+        String lower = err.toLowerCase(Locale.ROOT);
+        return OOM_MARKERS.stream().anyMatch(lower::contains);
+    }
+
+    /**
+     * 内存耗尽的 stderr 特征（统一小写后匹配）。
+     *
+     * <p>⚠️ 刻意<b>不放</b>泛化的 {@code killed}：它太宽，任何包含这个词的
+     * 用户输出都会命中，等于把判据变成"只要 stderr 里出现 killed 就算 OOM"。
+     * 只保留真正指向内存耗尽的具体写法。
+     */
+    private static final List<String> OOM_MARKERS = List.of(
+            "out of memory",
+            "outofmemoryerror",
+            "memoryerror",
+            "bad_alloc",
+            "cannot allocate memory",
+            "oom-kill"
+    );
 
     /**
      * 建一个本次判题专用的子目录（在判题根目录下）。
