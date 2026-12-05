@@ -382,9 +382,64 @@ Micrometer Tracing（+ Zipkin/Jaeger）是标准答案，但它带来 span 树�
 | 二进制无法执行 | `./cb: Permission denied`，退出码 126，文件明明有 `-rwxr-xr-x` | `/tmp` 是 **tmpfs + noexec**。判题目录改到 `/opt/oj-judge` |
 | 池容器里 `/oj` 是空的 | `chdir to cwd "/oj/.warmup-java" failed: no such file` | 用了**命名卷**，daemon 解析成 `/var/lib/docker/volumes/...`，与容器内路径对不上。必须用宿主机真实路径 |
 | 非 root 写不进判题目录 | `mkdir: permission denied` / 编译产物写不出 | 宿主目录属主 root、755。代码里 `makeDirWritableForContainer` 放开，顶层目录用 `workdir-init` 一次性容器预建 |
+| **宿主机 chmod 在 Windows 上"假成功"** | `go: failed to trim cache: open /ojcache/go-build/trim.txt: permission denied`<br>以及 nobody 写不出 `out_i.txt` / 编译产物 | **见下方专题**。宿主机 `Files.setPosixFilePermissions` 不抛异常、`stat` 甚至显示 777，但容器里看到的仍是 `root:755` |
 
 > 共同点：**沙箱容器是"容器里的容器"**，它看到的路径是 daemon 视角的宿主机路径，
-> 不是 judge-service 容器内的路径。理解这一点，上面五个坑就都能自己推出来。
+> 不是 judge-service 容器内的路径。理解这一点，上面几个坑都能自己推出来。
+
+#### 专题：为什么"宿主机 chmod"在 Windows 上无效
+
+这是最容易踩、最难查的一类，因为它**不报错**。
+
+读题服务的容器以 `--user 65534`（nobody）运行，而判题目录和工具链缓存目录
+都是**宿主机侧建的**，属主 root、权限 755。最初的做法是在 Java 里调：
+
+```java
+Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxrwxrwx"));
+```
+
+实测结果（同一个目录、同一个镜像）：
+
+```
+宿主机 Python os.chmod(p, 0o777)   → 不抛异常，宿主机 stat 显示 777
+宿主机 Java setPosixFilePermissions → 同上，"成功"
+但容器里 ls -ldn                   → drwxr-xr-x root root   ← 完全没变
+容器内 root 执行 chmod 777         → drwxrwxrwx            ← 有效且持久
+```
+
+原因：Windows 的 NTFS 没有 POSIX 权限位，bind mount 的属主/权限由
+Docker Desktop 的文件共享层统一映射。**宿主机侧的 chmod 根本传不过去**，
+而 API 又不会报错，于是变成"看起来修好了、实际没修"。
+
+暴露出两个真实故障：
+
+1. **Go 编译失败**：`failed to trim cache: open /ojcache/go-build/trim.txt: permission denied`
+   （Go 编译完会写 trim.txt 维护缓存，写不了就报错，被当成「编译错误」）
+2. **判题莫名失败**：`out_0.txt`、`Main.class`、`main` 都写不出来 ——
+   用户看到的是「运行错误」，但代码本身完全没问题
+
+修法：**改由容器内以 root 执行 chmod**。起一个一次性 `alpine` 容器，
+把目标目录挂进去 `chmod -R a+rwX`，用完即删。
+
+```java
+// 用 a+rwX（大写 X）而不是 a+rwx：目录加执行位，普通文件不加
+docker run --rm --network=none -v <hostDir>:<containerPath> alpine sh -c "chmod -R a+rwX <containerPath>"
+```
+
+两个实现要点：
+
+- **挂载目标目录本身，不是父目录**。判题目录和缓存目录在判题时是两个独立的
+  `-v`，只挂父目录的话另一个在容器里根本不存在（会报 `No such file or directory`）。
+- **判断是否可信要看操作系统，不能看权限位**。因为 Windows 上 `stat` 会说 777。
+  代码里 `isHostChmodTrustworthy()` 直接看 `os.name`：
+  Windows/macOS 一律走容器内 chmod；Linux 上宿主机 chmod 是真的，省掉这次开销。
+
+性能取舍：
+- 缓存目录修一次就够了（`cacheChmodDone` 标记），它是长期复用的
+- 判题目录每次新建，所以每个判题进程第一次判断平台后，后续按结论走
+
+> 这个坑的价值在于：**"操作成功但没效果"比"操作失败"难查得多**。
+> 排查时不能只看 API 有没有报错，必须到容器里 `ls -ldn` 看真实权限。
 
 ---
 

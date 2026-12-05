@@ -250,6 +250,30 @@ public class DockerCodeSandbox implements CodeSandbox {
 
     private final ContainerPool pool;
 
+    /**
+     * 缓存目录权限是否已经修正过。
+     *
+     * <p>修正需要起一个一次性容器，不能每次判题都做。
+     * 容器内的 chmod 是持久的（写在挂载目录上），所以成功一次就不用再试。
+     *
+     * <p>用 {@code volatile}：判题线程池是多线程的，多个线程可能同时走到这里。
+     * 即使两个线程都去 chmod 也无害（幂等），但至少要保证可见性，
+     * 避免"明明修过了却一直重试"。
+     */
+    private volatile boolean cacheChmodDone = false;
+
+    /**
+     * 宿主机侧的 chmod 是否可信。
+     *
+     * <p>Linux 上 {@code Files.setPosixFilePermissions} 是真的生效，不必再起容器；
+     * Windows + Docker Desktop 上它假成功（宿主机看到 777，容器里仍是 755），
+     * 必须额外在容器内 chmod。
+     *
+     * <p>用 {@code volatile Boolean}：null = 还没判断过。
+     * 判一次就够了，之后所有判题按同一个结论走。
+     */
+    private volatile Boolean hostChmodReliable = null;
+
     public DockerCodeSandbox(ContainerPool pool) {
         this.pool = pool;
     }
@@ -788,14 +812,60 @@ public class DockerCodeSandbox implements CodeSandbox {
      * 由容器内进程自己创建，属主就是那个 uid，不需要额外处理。
      */
     private void makeWorldWritable(Path dir) {
-        // 目录本身：rwxrwxrwx
+        // 宿主机侧先试一次（Linux 上这就是全部所需，成本为零）
         setPermissionsQuietly(dir, "rwxrwxrwx");
-        // 目录里已经写好的文件（源码、用例输入、run.sh）：rw-rw-rw-
         try (Stream<Path> files = Files.list(dir)) {
             files.forEach(file -> setPermissionsQuietly(file, "rw-rw-rw-"));
         } catch (Exception e) {
-            log.warn("放开判题目录权限失败（可能影响非 root 容器写入）：{}", dir, e);
+            log.debug("宿主机侧放开判题目录权限失败：{}", dir, e);
         }
+
+        // ⚠️ Windows + Docker Desktop 上宿主机 chmod 是「假成功」：
+        // 不抛异常、stat 甚至显示 777，但容器里看到的仍是 root:755，
+        // nobody 于是写不了 out_i.txt 和编译产物，表现为判题莫名变成「运行错误」。
+        //
+        // 判题目录是每次判题新建的，不能像缓存那样"只做一次"，
+        // 但也不能每次判题都起一个 docker run（那要几百毫秒，正好抵消容器池的收益）。
+        //
+        // 折中：**判一次宿主机 chmod 是否可信，记下来**。
+        // Linux 上可信 → 之后一次容器都不起；Windows 上不可信 → 之后每次都走容器内修正。
+        if (hostChmodReliable == null) {
+            hostChmodReliable = isHostChmodTrustworthy(dir);
+        }
+        if (Boolean.FALSE.equals(hostChmodReliable)) {
+            chmodPathInContainer(dir, MOUNT_POINT + "/" + dir.getFileName());
+        }
+    }
+
+    /**
+     * 宿主机侧的 chmod 在这个平台上是否可信。
+     *
+     * <p><b>不能只看宿主机 stat</b>：Windows 的 NTFS 没有 POSIX 权限位，
+     * {@code setPosixFilePermissions} 不抛异常，宿主机 {@code stat} 甚至显示 777，
+     * 但容器里看到的仍是 {@code drwxr-xr-x root root}。
+     *
+     * <p>所以判断依据是<b>操作系统</b>而不是权限位本身：
+     * <ul>
+     *   <li>非 Windows（Linux/macOS）→ 可信。macOS 的 Docker Desktop 也有类似
+     *       映射问题，但它至少支持 POSIX 权限位，行为比 Windows 好得多；
+     *       为稳妥起见 macOS 也当作不可信。</li>
+     *   <li>Windows → 一律不可信，必须走容器内 chmod。</li>
+     * </ul>
+     *
+     * <p>这个判断只在进程内第一次判题时做一次，之后按结论走。
+     */
+    private boolean isHostChmodTrustworthy(Path probeDir) {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win") || os.contains("mac")) {
+            log.info("当前系统是 {}，宿主机 chmod 对挂载目录不可靠，将在容器内修正权限", os);
+            return false;
+        }
+        // Linux：宿主机 chmod 真的生效，验证一次即可
+        boolean ok = isWorldWritable(probeDir);
+        if (!ok) {
+            log.warn("宿主机 chmod 未生效（目录仍非 777），改在容器内修正：{}", probeDir);
+        }
+        return ok;
     }
 
     /**
@@ -805,27 +875,163 @@ public class DockerCodeSandbox implements CodeSandbox {
      * <p>它是从宿主机挂进去的（{@code /ojcache}），由<b>宿主机侧</b>创建，
      * 通常是 root 拥有、755。容器以 {@code nobody} 运行时：
      * <pre>
-     *   Go:     failed to initialize build cache at /ojcache/go-build:
-     *           mkdir /ojcache/go-build: permission denied
-     *   C++:    （若把中间产物指向 /tmp 之外，同样会失败）
+     *   go: failed to trim cache: open /ojcache/go-build/trim.txt: permission denied
+     *   go: failed to initialize build cache at /ojcache/go-build:
+     *       mkdir /ojcache/go-build: permission denied
      * </pre>
-     * 而且这个错误发生在**编译阶段**，会被报成「编译错误」——
-     * 用户会以为是自己的代码有问题。
+     * 这个错误发生在**编译阶段**，会被报成「编译错误」——
+     * 用户会以为是自己的代码有问题，而实际上代码完全没问题。
      *
-     * <p>它与判题目录不同：判题目录每次judge都新建，这个缓存目录是长期复用的，
-     * 所以除了放开权限，还要把里面<b>已有的子目录</b>一并放开（Go 会建很多两级哈希目录）。
+     * <h3>⚠️ 关键：必须由<b>容器内</b>执行 chmod，宿主机侧改不动</h3>
+     * <p>这是踩过的坑。原本这里用 Java 的 {@code Files.setPosixFilePermissions}
+     * 在宿主机侧 chmod，在 Windows + Docker Desktop 上会<b>假成功</b>：
+     * <ul>
+     *   <li>{@code os.chmod(path, 0o777)} 不抛异常，宿主机 {@code stat} 甚至显示 777</li>
+     *   <li>但容器里看到的仍然是 {@code drwxr-xr-x root root}</li>
+     * </ul>
+     * 原因是 Windows 的 NTFS 没有 POSIX 权限位，bind mount 的属主/权限由
+     * Docker Desktop 的文件共享层统一映射，宿主机侧的 chmod 传不过去。
+     *
+     * <p>实测对比（同一个目录，同一个容器镜像）：
+     * <pre>
+     *   宿主机 chmod 777  → 容器里仍 drwxr-xr-x root root   ← 无效
+     *   容器内 chmod 777  → 容器里 drwxrwxrwx             ← 有效且持久
+     * </pre>
+     * 所以这里改成用一个一次性 root 容器进去 chmod。代价是每次判题多一次
+     * {@code docker run}，但只在缓存目录需要修正时才会触发。
+     *
+     * <p>与判题目录不同：这个缓存目录是<b>长期复用</b>的，Go 会在里面建
+     * 两层哈希目录 + trim.txt，所以除了目录本身，已有内容也要一并放开。
      */
     private void makeCacheWritable(Path cacheDir) {
         if (cacheDir == null) {
             return;
         }
+        // 宿主机侧仍然试一次（Linux 上这样是够的，能省掉一次 docker run）
         setPermissionsQuietly(cacheDir, "rwxrwxrwx");
-        // 递归放开已有内容：Go 的 build cache 是一棵很深的哈希目录树
-        try (Stream<Path> walk = Files.walk(cacheDir, 3)) {
-            walk.forEach(p -> setPermissionsQuietly(p,
-                    Files.isDirectory(p) ? "rwxrwxrwx" : "rw-rw-rw-"));
+
+        // 已经成功修正过一次就不再重复 —— 每次判题都起一个 docker run 太浪费。
+        // 缓存目录是长期复用的，修正一次就一直有效（容器内 chmod 是持久的）。
+        // 只有进程重启或目录被重建时才需要再做一次。
+        if (cacheChmodDone) {
+            return;
+        }
+        if (hostChmodReliable == null) {
+            hostChmodReliable = isHostChmodTrustworthy(cacheDir);
+        }
+        // 宿主机 chmod 可信（Linux）且真的生效 → 到此为止
+        if (Boolean.TRUE.equals(hostChmodReliable) && isWorldWritable(cacheDir)) {
+            cacheChmodDone = true;
+            return;
+        }
+        cacheChmodDone = chmodInContainer(cacheDir);
+    }
+
+    /**
+     * 让缓存目录在<b>容器内</b>变成可写。
+     *
+     * <p>起一个一次性 root 容器（镜像用 alpine，最轻），
+     * 把判题根目录挂进去，递归 chmod。完成后容器自动删除。
+     *
+     * <p>为什么用 root：挂进来的目录属主是 root，只有 root 能改它的权限位。
+     * 这里不是执行用户代码，不存在安全风险 —— 用户代码仍然在
+     * {@code --user nobody} 的沙箱里跑。
+     *
+     * @return true 表示修正成功（后续不必再试）
+     */
+    private boolean chmodInContainer(Path cacheDir) {
+        return chmodPathInContainer(cacheDir, CACHE_MOUNT_POINT);
+    }
+
+    /**
+     * 起一个一次性 root 容器，对某个挂载路径递归放开权限。
+     *
+     * <p>这是「宿主机 chmod 在 Windows 上无效」的通用解法。判题目录和
+     * 工具链缓存目录都会用到它，所以抽成一个方法。
+     *
+     * <p>要点：
+     * <ul>
+     *   <li>挂载<b>目标目录本身</b>，不是父目录 —— 判题目录和缓存目录在
+     *       判题时是两个独立的 {@code -v}，只挂父目录的话另一个看不到。</li>
+     *   <li>用 {@code a+rwX}（大写 X）而不是 {@code a+rwx}：目录加执行位、
+     *       普通文件不加。放开到"可执行"既没必要也容易让人误会。</li>
+     *   <li>用 root：挂进来的目录属主是 root，只有 root 能改权限位。
+     *       这里不执行用户代码，用户代码仍在 {@code --user nobody} 的沙箱里跑。</li>
+     * </ul>
+     *
+     * @param hostDir     宿主机侧的目录
+     * @param containerPath 该目录在容器内的挂载点
+     * @return true 表示修正成功
+     */
+    private boolean chmodPathInContainer(Path hostDir, String containerPath) {
+        return chmodPathInContainerStatic(hostDir, containerPath);
+    }
+
+    /**
+     * 静态版本：供 {@link ContainerPool} 复用（它没有沙箱实例）。
+     *
+     * <p>实现与实例方法完全一致，只是抽成静态以便共用 ——
+     * 两条创建路径必须用同一份逻辑，否则会悄悄分叉。
+     */
+    static boolean chmodPathInContainerStatic(Path hostDir, String containerPath) {
+        final String image = "alpine";
+        try {
+            Process process = new ProcessBuilder(
+                    "docker", "run", "--rm",
+                    "--network=none",
+                    "-v", mountArgStatic(hostDir, containerPath),
+                    image,
+                    "sh", "-c",
+                    "chmod -R a+rwX " + containerPath)
+                    .redirectErrorStream(true)
+                    .start();
+            if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                log.warn("容器内修正权限超时：{}", containerPath);
+                return false;
+            }
+            String output = new String(process.getInputStream().readAllBytes(),
+                    StandardCharsets.UTF_8).trim();
+            if (process.exitValue() != 0) {
+                log.warn("容器内修正权限失败：{} → {}。"
+                        + "如果持续出现，请先执行 docker pull alpine",
+                        containerPath, output);
+                return false;
+            }
+            log.debug("已在容器内放开权限：{}", containerPath);
+            return true;
         } catch (Exception e) {
-            log.warn("放开工具链缓存权限失败（Go/C++ 编译可能受影响）：{}", cacheDir, e);
+            log.warn("容器内修正权限失败：{}", containerPath, e);
+            return false;
+        }
+    }
+
+    /**
+     * 静态版本的挂载路径转换（{@link #mountArg} 是实例方法）。
+     */
+    private static String mountArgStatic(Path hostPath, String target) {
+        String path = hostPath.toString().replace('\\', '/');
+        if (path.length() >= 2 && Character.isLetter(path.charAt(0)) && path.charAt(1) == ':') {
+            return "/" + Character.toLowerCase(path.charAt(0)) + path.substring(2) + ":" + target;
+        }
+        return path + ":" + target;
+    }
+
+    /**
+     * 宿主机侧这个目录是否已经是「所有人可写」。
+     *
+     * <p>注意：Windows 上这个判断可能返回 true 而容器里其实不是 777 ——
+     * 所以它只能用来"省掉一次 docker run"，不能当作容器内权限的依据。
+     * 真正的兜底是下面 {@link #chmodInContainer} 里那次 chmod，
+     * 以及 Go 自己写失败时的重试（见 LanguageEnum.GO 的注释）。
+     */
+    private boolean isWorldWritable(Path dir) {
+        try {
+            var perms = Files.getPosixFilePermissions(dir);
+            return perms.contains(java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE);
+        } catch (Exception e) {
+            // 拿不到 POSIX 权限（Windows）→ 当作"不确定"，返回 false 走容器内修正
+            return false;
         }
     }
 
@@ -870,6 +1076,34 @@ public class DockerCodeSandbox implements CodeSandbox {
             return;
         }
         makeWritableByContainer(path, "rwxrwxrwx");
+    }
+
+    /**
+     * 确保某个目录能被容器内的非 root 用户读写（宿主机 + 容器内两层）。
+     *
+     * <p>包级可见：{@link ContainerPool} 建池容器时也要用 —— 池容器挂的是同一个根目录，
+     * 两条创建路径必须保持同一口径，否则会出现"池容器能用、一次性容器不能用"
+     * 这种极难排查的不一致。
+     *
+     * <p>为什么需要"两层"：宿主机侧 chmod 在 Linux 上够了，但在 Windows +
+     * Docker Desktop 上是<b>假成功</b>（不报错、stat 显示 777，容器里仍是 root:755）。
+     * 所以只要平台不可信，就再进容器用 root chmod 一次。
+     *
+     * @param hostDir       宿主机侧目录
+     * @param containerPath 该目录在容器内的挂载点
+     */
+    static void ensureWritableForContainer(Path hostDir, String containerPath) {
+        if (hostDir == null) {
+            return;
+        }
+        makeWritableByContainer(hostDir, "rwxrwxrwx");
+
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("win") || os.contains("mac")) {
+            // 平台不可信：直接在容器内修正
+            chmodPathInContainerStatic(hostDir, containerPath);
+        }
+        // Linux 上宿主机 chmod 是真的生效，不必多起一个容器
     }
 
     /**

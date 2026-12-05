@@ -233,10 +233,15 @@ public class ContainerPool implements DisposableBean {
             Path cache = Files.createDirectories(root.resolve(DockerCodeSandbox.CACHE_DIR_NAME));
             // 池容器挂的是整个判题根目录，而容器内是 nobody、宿主机建出来的是 root:755。
             // 不放开的话，容器里连子目录都建不了（表现为 ./main: Permission denied）。
-            // 与 DockerCodeSandbox#createJudgeDir 是同一件事，两处都要做：
-            // 池容器可能比沙箱先创建，谁先跑谁就得保证根目录可写。
-            DockerCodeSandbox.makeDirWritableForContainer(root);
-            DockerCodeSandbox.makeDirWritableForContainer(cache);
+            //
+            // ⚠️ 只做宿主机 chmod 是不够的：Windows + Docker Desktop 上它会假成功
+            // （不报错、stat 显示 777，但容器里仍是 root:755）。必须由容器内以 root
+            // 再修正一次 —— 见 DockerCodeSandbox#ensureWritableForContainer 的说明。
+            //
+            // 池容器只创建一次、之后长期复用，所以这里付一次 docker run 的代价是值得的。
+            DockerCodeSandbox.ensureWritableForContainer(root, DockerCodeSandbox.MOUNT_POINT);
+            DockerCodeSandbox.ensureWritableForContainer(cache,
+                    DockerCodeSandbox.CACHE_MOUNT_POINT);
 
             List<String> args = new ArrayList<>(List.of("docker", "run", "-d"));
             args.addAll(List.of(
