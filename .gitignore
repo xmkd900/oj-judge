@@ -48,6 +48,8 @@ oj_data.sql
 CACHE-TUTORIAL.md
 SANDBOX-TUTORIAL.md
 SECURITY-TUTORIAL.md
+# RESUME.md 是个人求职材料，和项目本身无关，不放进仓库
+RESUME.md
 .workbuddy/
 .zcode/
 
