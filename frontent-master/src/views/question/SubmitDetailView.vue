@@ -184,7 +184,7 @@ const resultColor = computed(() => {
   const s = submit.value;
   if (!s) return "gray";
   if (s.status === 2) return "green";
-  if (s.judgeInfo?.message === "判题服务异常") return "orange";
+  if (questionApi.isSystemError(s.judgeInfo?.message)) return "orange";
   if (s.status === 3) return "red";
   if (s.status === 1) return "arcoblue";
   return "gray";

@@ -356,6 +356,24 @@ export function formatSubmitStatus(status?: number): string {
 }
 
 /**
+ * 结论是否为「判题服务异常」（平台侧问题，不是用户代码错了）。
+ *
+ * <p>⚠️ 这个判断<b>只能按文案</b>：后端 `judgeInfo` 里只有 `message` 一个字符串，
+ * 没有类似 `status` 的稳定枚举码。所以这里把文案收在一个地方，
+ * 后端哪天改字，只改这一处。
+ *
+ * <p>为什么值得单独抽出来：它决定了 UI 用<b>橙色</b>还是<b>红色</b>。
+ * 判题服务异常是我方的问题（Docker 没起、沙箱崩了），用户重新提交就行；
+ * 标成红色会让用户以为是自己代码写错了，白排查半天。
+ *
+ * <p>理想做法是让后端在 `JudgeInfo` 里加一个 `status` 枚举字段，
+ * 前端就不必依赖文案了 —— 已在已知局限里记了一笔。
+ */
+export function isSystemError(message?: string): boolean {
+  return message === "判题服务异常";
+}
+
+/**
  * 各语言的初始代码模板。
  *
  * 为什么必须有这个：判题沙箱把源码写成固定文件名再编译，

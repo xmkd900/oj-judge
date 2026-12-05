@@ -107,17 +107,31 @@
           :language="form.language"
           :handle-change="changeCode"
         />
+        <!--
+          判题中禁用按钮。
+          不这么做的话用户连点会提交好几次：既浪费判题资源（每份都要起容器），
+          又会让多个轮询同时跑、结果互相覆盖 —— 最后显示哪个是随机的。
+        -->
         <a-button
           type="primary"
           long
           style="margin-top: 12px"
+          :loading="submitting"
+          :disabled="submitting"
           @click="doSubmit"
         >
-          提交代码
+          {{ submitting ? "判题中…" : "提交代码" }}
         </a-button>
         <!-- 提交后直接把结论显示在这里，不用来回切页面 -->
         <div v-if="lastResult" style="margin-top: 16px">
-          <a-alert :type="lastResult.ok ? 'success' : 'error'">
+          <!--
+            三种颜色而不是两种：
+              通过       → success（绿）
+              判题服务异常 → warning（橙）—— 这是平台的问题，不是用户代码错了，
+                          不该和"你写错了"用同一个颜色，否则用户会以为是自己代码有问题
+              其它       → error（红）
+          -->
+          <a-alert :type="resultAlertType">
             {{ lastResult.message }}
             <span v-if="lastResult.time != null">
               · 耗时 {{ formatTime(lastResult.time) }}
@@ -139,7 +153,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import message from "@arco-design/web-vue/es/message";
 import CodeEditor from "@/components/CodeEditor.vue";
 import MdViewer from "@/components/MdViewer.vue";
@@ -254,7 +268,25 @@ const lastResult = ref<{
   memory?: number | null;
   errorMessage?: string;
 }>();
-let watchingSubmitId: number | undefined;
+
+/**
+ * 页面是否已卸载。
+ *
+ * <p>轮询要跑几十秒，用户可能中途就切走了。卸载后还继续请求
+ * 既浪费配额（还会触发后端限流），也可能在组件已销毁后改状态。
+ *
+ * <p>用 `let` 而不是 ref：它不需要触发渲染，只要一个可变标记。
+ */
+let unmounted = false;
+
+/**
+ * 是否有一次提交正在判题。
+ *
+ * <p>用途：禁用「提交代码」按钮，防止连点。
+ * 没有它的时候，双击就是两次提交 —— 每份都要起一个容器，
+ * 而且两个轮询会互相覆盖 lastResult，最后显示哪一条是随机的。
+ */
+const submitting = ref(false);
 
 /**
  * 提交代码。
@@ -268,6 +300,11 @@ const doSubmit = async () => {
   if (!question.value?.id) {
     return;
   }
+  // 防连点：判题要几秒到几十秒，这期间按钮保持 disabled
+  if (submitting.value) {
+    return;
+  }
+  submitting.value = true;
   lastResult.value = undefined;
   try {
     const submitId = await questionApi.doQuestionSubmit({
@@ -275,10 +312,11 @@ const doSubmit = async () => {
       questionId: question.value.id,
     });
     message.success("提交成功，正在判题…");
-    watchingSubmitId = submitId;
     await pollResult(submitId);
   } catch (error: any) {
     message.error("提交失败：" + (error?.message ?? "请稍后重试"));
+  } finally {
+    submitting.value = false;
   }
 };
 
@@ -290,11 +328,22 @@ const doSubmit = async () => {
  */
 const pollResult = async (submitId: number) => {
   for (let i = 0; i < 60; i++) {
+    // 用户切走页面就别再请求了：省配额，也避免在组件销毁后改状态
+    if (unmounted) {
+      return;
+    }
     try {
       const rec = await questionApi.getQuestionSubmitById(submitId);
       if ((rec.status ?? 0) >= 2) {
         lastResult.value = {
-          ok: rec.judgeInfo?.message === "Accepted",
+          // ⚠️ 用数字 status 判断（2 = 通过），**不要**拿 judgeInfo.message 比对
+          // 英文 "Accepted" —— 后端的 message 是中文文案（"通过"），
+          // 比对英文的结果是：页面上明明写着"通过"，图标却永远是红色叉。
+          //
+          // 这正是这个 bug 的成因：message 是给人看的展示文字，会随文案调整而变，
+          // 拿它做逻辑判断等于把业务绑在文案上。项目里已有 isAccepted()，
+          // 就是为这件事准备的。
+          ok: questionApi.isAccepted(rec.status),
           message: rec.judgeInfo?.message ?? "未知",
           time: rec.judgeInfo?.time,
           memory: rec.judgeInfo?.memory,
@@ -317,9 +366,39 @@ onMounted(() => {
   loadData();
 });
 
+/**
+ * 离开页面时标记一下，让还在跑的轮询停下来。
+ *
+ * <p>不这么做的话，用户在判题途中切到别的页面，后台还会继续
+ * 每秒请求一次、一直跑满 60 次 —— 白耗配额，还会触发后端限流。
+ */
+onUnmounted(() => {
+  unmounted = true;
+});
+
 const changeCode = (value: string) => {
   form.value.code = value;
 };
+
+/**
+ * 结果提示框的颜色。
+ *
+ * <p>比 `ok ? success : error` 多一档：判题服务异常时给橙色。
+ * 那是平台自己的问题（Docker 没起、沙箱崩了），用户重新提交就行，
+ * 用红色会和"你代码写错了"混在一起，反而误导。
+ *
+ * <p>和提交记录页、提交详情页保持同一套颜色语义。
+ */
+const resultAlertType = computed<"success" | "warning" | "error">(() => {
+  const r = lastResult.value;
+  if (!r) {
+    return "error";
+  }
+  if (r.ok) {
+    return "success";
+  }
+  return questionApi.isSystemError(r.message) ? "warning" : "error";
+});
 </script>
 
 <style>

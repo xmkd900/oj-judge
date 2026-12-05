@@ -159,24 +159,21 @@ watchEffect(() => {
 });
 
 /**
- * 结论标签的颜色 + 文案来源。
+ * 结论标签的颜色。
  *
- * <p>这一列有两条数据来源，优先级是「结论 > 状态」：
- * <ol>
- *   <li>判完了 —— 用 {@code judgeInfo.message}（Accepted / 编译错误 / 超时……）</li>
- *   <li>还没判完 —— 退回 {@code status}（0 等待中 / 1 判题中）</li>
- * </ol>
+ * <p><b>通过与否看数字 status（2 = 通过），不比对文案。</b>
+ * message 是给用户看的展示文字，哪天改成「通过啦」判断就失效了 ——
+ * 做题页就踩过这个坑：它原本判断 `message === "Accepted"`，
+ * 而后端返回的是中文「通过」，于是页面上写着通过、图标却是红叉。
  *
- * <p>⚠️ 只认 "Accepted" 才算通过 —— message 是中英文混杂的，
- * 别按英文枚举去匹配。
+ * <p>还没出结果时退回 status（1 判题中 → 蓝，0 等待中 → 灰）。
  *
  * <p>「判题服务异常」单独给橙色：那是我们自己的问题（比如 Docker 没起），
  * 不是用户代码错了，不该和用户写错代码用同一个颜色。
  */
 const resultColor = (message?: string, status?: number): string => {
-  // 通过与否看数字状态，不比对文案（message 是会改的展示文字）
   if (status === 2) return "green";
-  if (message) return message === "判题服务异常" ? "orange" : "red";
+  if (message) return questionApi.isSystemError(message) ? "orange" : "red";
   if (status === 1) return "arcoblue";
   if (status === 3) return "red";
   return "gray";
